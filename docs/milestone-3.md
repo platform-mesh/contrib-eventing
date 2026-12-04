@@ -6,6 +6,11 @@ see decision 4.
 
 It builds on milestone 2 (snapshots, account path).
 
+> [!NOTE]
+> platform-mesh/platform-mesh#578 was closed without being merged. Keycloak
+> stays optional, and its reader client and event store are set up by hand
+> (`hack/steps/45-keycloak-reader.sh` locally).
+
 ## What the first consumer needs
 
 Their fork of iam-service publishes after every login, and their member lists

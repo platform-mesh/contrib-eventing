@@ -6,6 +6,11 @@ from a release and tries it.
 Tenant-scoped subscriptions are not part of the epic: milestone 2 decided on
 subscriptions for platform admins, filtered by org.
 
+> [!NOTE]
+> platform-mesh/platform-mesh#578 was closed without being merged. Keycloak
+> stays optional, and its reader client and event store are set up by hand
+> (`hack/steps/45-keycloak-reader.sh` locally).
+
 The installable module has its own issue
 ([#13](https://github.com/platform-mesh/contrib-eventing/issues/13)).
 Provider publishing

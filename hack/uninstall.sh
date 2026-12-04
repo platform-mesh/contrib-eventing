@@ -27,8 +27,7 @@ if kind_kubectl -n "$NS" get secret "$PROVIDER-provider-kubeconfig" >/dev/null 2
   fi
 fi
 
-# Undo exactly what hack/steps/45-keycloak-reader.sh changed (a stopgap until
-# platform-mesh/platform-mesh#578).
+# Undo exactly what hack/steps/45-keycloak-reader.sh changed.
 log "Reverting the Keycloak stopgap"
 stopgap=$(kind_kubectl -n "$NS" get configmap eventing-keycloak-reader-stopgap -o json 2>/dev/null || true)
 for realm in $(jq -r '.data // {} | keys[] | select(. != "contrib-eventing-keycloak-reader")' <<<"${stopgap:-null}"); do
@@ -44,7 +43,7 @@ for realm in $(jq -r '.data // {} | keys[] | select(. != "contrib-eventing-keycl
   keycloak PUT "/admin/realms/$realm/events/config" -o /dev/null -d "$new"
 done
 # Deleting the client drops its role mappings. Only if the stopgap created it:
-# a client that security-operator manages has to stay.
+# a client that was there before has to stay.
 if [[ $(jq -r '.data["contrib-eventing-keycloak-reader"] // empty' <<<"${stopgap:-null}") == created ]]; then
   reader_uuid=$(keycloak GET "/admin/realms/master/clients?clientId=contrib-eventing-keycloak-reader" | jq -r '.[0].id // empty')
   [[ -z $reader_uuid ]] || keycloak DELETE "/admin/realms/master/clients/$reader_uuid" -o /dev/null
@@ -67,7 +66,7 @@ fi
 kind_kubectl -n knative-eventing delete networkpolicy -l "app.kubernetes.io/name=eventing,app.kubernetes.io/instance=$PROVIDER" \
   --ignore-not-found >/dev/null
 kind_kubectl -n "$NS" delete configmap eventing-openfga-adapter-state eventing-keycloak-adapter-state --ignore-not-found >/dev/null
-# The reader Secret is the stopgap's, unless security-operator manages the client.
+# The reader Secret is the stopgap's, so it goes only if the stopgap ran.
 if [[ -n $stopgap ]]; then
   kind_kubectl -n "$NS" delete secret contrib-eventing-keycloak-reader --ignore-not-found >/dev/null
   kind_kubectl -n "$NS" delete configmap eventing-keycloak-reader-stopgap --ignore-not-found >/dev/null

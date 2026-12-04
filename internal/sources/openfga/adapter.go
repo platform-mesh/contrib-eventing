@@ -211,7 +211,7 @@ func (a *Adapter) publishNew(ctx context.Context, org string, st *orgState) (boo
 		return false, err
 	}
 	moved := false
-	for _, p := range u.pages {
+	for i, p := range u.pages {
 		// The accounts that changed in this page, in order, with their last change.
 		var accounts []membership
 		last := map[string]Change{}
@@ -250,7 +250,9 @@ func (a *Adapter) publishNew(ctx context.Context, org string, st *orgState) (boo
 				return moved, err
 			}
 		}
-		if p.next != "" && p.next != st.Token {
+		// A write split over two pages is read again as a whole, so its
+		// changes keep their answer.
+		if p.next != "" && p.next != st.Token && !splitsWrite(u.pages, i) {
 			st.Token = p.next
 			moved = true
 		}
@@ -350,35 +352,69 @@ func (a *Adapter) joinsAndLeaves(ctx context.Context, st *orgState, pages []page
 		pages, newPages = append(pages, more...), more
 	}
 
+	var all []Change
+	for _, p := range pages {
+		all = append(all, p.changes...)
+	}
 	joins := map[string]int{}
-	for i := len(pages) - 1; i >= 0; i-- {
-		for j := len(pages[i].changes) - 1; j >= 0; j-- {
-			c := pages[i].changes[j]
+	// Changes with the same timestamp are one write and count as one step, so
+	// a revoke and grant in one write neither leave nor join.
+	for end := len(all); end > 0; {
+		start := end - 1
+		for start > 0 && all[start-1].Timestamp.Equal(all[start].Timestamp) {
+			start--
+		}
+		after := map[string]bool{}
+		grant, revoke := map[string]Change{}, map[string]Change{}
+		for _, c := range slices.Backward(all[start:end]) {
 			m, ok := parseMembership(c.TupleKey)
 			if !ok {
 				continue
 			}
-			have := roles[m.user]
-			if c.Operation == opWrite {
-				if !have[c.TupleKey.Object] {
-					a.warnMismatch(st, m.user, c)
-				}
-				delete(have, c.TupleKey.Object)
-				if len(have) == 0 {
-					joins[changeKey(c)] = joined
-				}
-				continue
-			}
-			if have[c.TupleKey.Object] {
+			have, obj, write := roles[m.user], c.TupleKey.Object, c.Operation == opWrite
+			if have[obj] != write {
 				a.warnMismatch(st, m.user, c)
 			}
-			if len(have) == 0 || (len(have) == 1 && have[c.TupleKey.Object]) {
-				joins[changeKey(c)] = left
+			// The change wins over the roles read now.
+			setRole(have, obj, write)
+			if _, ok := after[m.user]; !ok {
+				after[m.user] = len(have) > 0
 			}
-			have[c.TupleKey.Object] = true
+			setRole(have, obj, !write)
+			if write {
+				grant[m.user] = c
+			} else if _, ok := revoke[m.user]; !ok {
+				revoke[m.user] = c
+			}
 		}
+		// Keyed by the user's first grant or last revoke in the write.
+		for user, hadAfter := range after {
+			hadBefore := len(roles[user]) > 0
+			if !hadBefore && hadAfter {
+				joins[changeKey(grant[user])] = joined
+			} else if hadBefore && !hadAfter {
+				joins[changeKey(revoke[user])] = left
+			}
+		}
+		end = start
 	}
 	return unread{pages: pages, joins: joins}, nil
+}
+
+func setRole(roles map[string]bool, object string, has bool) {
+	if has {
+		roles[object] = true
+	} else {
+		delete(roles, object)
+	}
+}
+
+// splitsWrite tells whether a write continues from page i into the next.
+func splitsWrite(pages []page, i int) bool {
+	if i+1 >= len(pages) || len(pages[i].changes) == 0 || len(pages[i+1].changes) == 0 {
+		return false
+	}
+	return pages[i].changes[len(pages[i].changes)-1].Timestamp.Equal(pages[i+1].changes[0].Timestamp)
 }
 
 // warnMismatch logs a change that doesn't fit the user's current roles, for
@@ -458,8 +494,11 @@ func (a *Adapter) publishFirstLogins(ctx context.Context, org string, st *orgSta
 		seen := map[string]bool{}
 		for _, t := range tuples {
 			m, ok := parseMembership(t)
+			if !ok || m.user != l.UserID {
+				continue
+			}
 			id := contract.AccountID(m.cluster, m.account)
-			if !ok || m.user != l.UserID || seen[id] {
+			if seen[id] {
 				continue
 			}
 			seen[id] = true

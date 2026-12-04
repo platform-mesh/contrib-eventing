@@ -32,11 +32,11 @@ More detail: [architecture](docs/architecture.md), [event contract](docs/contrac
 
 - Membership events (a user gets or loses a role on an account) and a snapshot
   of an account's members after each change, read from OpenFGA. Events carry the
-  account's workspace path. The snapshot has the members' emails and first and
-  last names where Keycloak knows them. A user's first login sends the
-  snapshots of their accounts, too.
-- A login event after every login to an org's Keycloak realm, with the user's
-  email and names.
+  account's workspace path. The snapshot has the members' emails, and with the
+  optional Keycloak part also their first and last names; a user's first login
+  then sends the snapshots of their accounts, too.
+- With the optional Keycloak part, a login event after every login to an org's
+  Keycloak realm, with the user's email and names.
 - An event when a user joins an org (their first role in it, an invite
   included) or leaves it (their last role removed), read from OpenFGA.
 - Subscriptions for platform admins, covering all orgs or some of them, with
@@ -82,22 +82,31 @@ Coming from the old install (namespace `contrib-eventing`, workspace
    adapter reads account paths with it. The entry is read-only; drop
    `readOnly` on a platform-mesh-operator from before
    [platform-mesh#591](https://github.com/platform-mesh/platform-mesh/pull/591).
-3. **Keycloak access** (optional), for login events and names:
-   security-operator with
-   `--idp-events-reader-client=contrib-eventing-keycloak-reader`
-   ([platform-mesh/platform-mesh#606](https://github.com/platform-mesh/platform-mesh/pull/606)),
-   and the client's credentials in the Secret `contrib-eventing-keycloak-reader`
-   (keys `client_id`, `client_secret`) in `platform-mesh-system`. Then set
-   `keycloak.readerSecret: contrib-eventing-keycloak-reader`; the chart refuses
-   to install if that Secret is missing. Without it there are no login events
-   and no names.
-4. **The ManagedProvider.** Apply
+3. **The ManagedProvider.** Apply
    [`config/install/managedprovider.yaml`](config/install/managedprovider.yaml),
    which installs the OCM component, with your base domain, the hosts sinks
    may point at and the user claim. All values are in
    [`charts/eventing/values.yaml`](charts/eventing/values.yaml). Without OCM,
    [`managedprovider-flux.yaml`](config/install/managedprovider-flux.yaml)
    installs the chart straight from its OCI registry.
+
+### Logins and names (optional)
+
+Membership events, snapshots and user created and deleted work with any IdP.
+Login events, and first and last names on members and created users, need the
+bundled Keycloak and two settings in it for every org realm:
+
+- the event store switched on for `LOGIN` events, with a retention longer than
+  eventing may be down;
+- a client in the `master` realm with a service account that has only the
+  roles `view-events` and `view-users` of the org realm's management client
+  (`<org>-realm`).
+
+Put the client's credentials in the Secret `contrib-eventing-keycloak-reader`
+(keys `client_id`, `client_secret`) in `platform-mesh-system` and set
+`keycloak.readerSecret: contrib-eventing-keycloak-reader`; the chart refuses to
+install if that Secret is missing. Platform Mesh doesn't make these settings
+itself, so an org created later needs them too.
 
 Subscriptions go into eventing's workspace, which a platform admin finds in
 `root:providers`:
@@ -150,14 +159,11 @@ to the image loaded into kind.
 kubectl -n eventing-demo-sink logs deploy/event-display
 ```
 
-Unless security-operator manages the Keycloak reader client, the install also
-sets up read-only access to Keycloak, as a stopgap until Platform Mesh provides
-it ([platform-mesh/platform-mesh#578](https://github.com/platform-mesh/platform-mesh/issues/578)):
-a client in the `master` realm with only `view-events` and `view-users` on the org realms, and the
-event store of the org realms switched on for logins, with 7 days of retention
-(`KEYCLOAK_EVENTS_RETENTION`, in seconds). `hack/uninstall.sh` undoes exactly that. Orgs created
-after the install are not covered until #578 lands; running `./hack/install.sh` again covers them.
-The demo user can log in with `./hack/login.sh`, which makes the sink show a `user.loggedin` event.
+The local install also makes the Keycloak settings for
+[logins and names](#logins-and-names-optional) as the Keycloak admin, with 7
+days of retention (`KEYCLOAK_EVENTS_RETENTION`, in seconds).
+`hack/uninstall.sh` undoes exactly that. Orgs created after the install are
+covered by running `./hack/install.sh` again. The demo user can log in with `./hack/login.sh`, which makes the sink show a `user.loggedin` event.
 
 The sink shows a `membership.granted` event. `./hack/add-member.sh --remove`
 takes the role away again, `./test/e2e.sh` checks the whole path,

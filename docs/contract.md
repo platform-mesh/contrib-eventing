@@ -248,6 +248,9 @@ Attributes are as for login events; `time` is when the role changed.
   an `id` of their own that the same change always gives. Once the `User`
   resource of ADR 018 exists they come from it, with the same types, fields
   and per org meaning.
+- **Role changes in two calls.** Until then, changing the role of a user with
+  a single role by a revoke and then a grant in separate calls sends deleted
+  and then created. Changes in one write count as one step and send neither.
 - **Same limits as membership.** Org deletion sends no deleted events, and
   nothing from before eventing was installed is sent.
 

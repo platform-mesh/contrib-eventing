@@ -74,8 +74,7 @@ keycloak_state() {
 install() { "$ROOT/hack/install.sh" >"$SECRET_DIR/install-check.log" 2>&1 || die "install.sh failed, see $SECRET_DIR/install-check.log"; }
 
 if $uninstall; then
-  # What the stopgap changed, to check that uninstall.sh undid it. There is none
-  # if security-operator manages the reader client.
+  # What the stopgap changed, to check that uninstall.sh undid it.
   stopgap=$(kind_kubectl -n "$NS" get configmap eventing-keycloak-reader-stopgap --ignore-not-found -o json | jq -c '.data // {}')
   stopgap=${stopgap:-"{}"}
   workspace=$(eventing_workspace)
@@ -108,7 +107,7 @@ if $uninstall; then
     jq '[.spec.kcp.extraProviderConnections // [] | .[] | select(.secret | startswith("contrib-eventing"))] | length')
   [[ $connections == 0 ]] && pass "no provider connections" || fail "$connections provider connections left"
 
-  # security-operator's reader client and Secret stay.
+  # A reader client that was there before the stopgap stays.
   if [[ $(jq -r '.["contrib-eventing-keycloak-reader"] // empty' <<<"$stopgap") == created ]]; then
     [[ -z $(keycloak GET "/admin/realms/master/clients?clientId=contrib-eventing-keycloak-reader" | jq -r '.[0].id // empty') ]] &&
       pass "Keycloak reader client gone" || fail "Keycloak reader client still there"

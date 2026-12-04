@@ -47,6 +47,17 @@ func (f *changelogFGA) add(store string, write bool, user, object string) {
 	f.logs[store] = append(f.logs[store], Change{TupleKey: TupleKey{User: "user:" + user, Relation: "assignee", Object: object}, Operation: op, Timestamp: at})
 }
 
+// sameWrite puts the last n changes of the store into one write, with the
+// timestamp of the first of them.
+func (f *changelogFGA) sameWrite(store string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	log := f.logs[store]
+	for i := len(log) - n + 1; i < len(log); i++ {
+		log[i].Timestamp = log[len(log)-n].Timestamp
+	}
+}
+
 func (f *changelogFGA) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	store := strings.Split(r.URL.Path, "/")[2]
 	if strings.HasSuffix(r.URL.Path, "/changes") {
@@ -164,6 +175,65 @@ func TestFirstAndLastRole(t *testing.T) {
 	h.fga.add("s-beta", true, "alice", role("team-x", "member"))
 	h.run(t, "beta", &orgState{StoreID: "s-beta"})
 	assert.Equal(t, []string{"created alice"}, h.userEvents())
+}
+
+// A role change of a user with a single role, made as revoke and grant in one
+// write, is neither a leave nor a join. In two writes it is both.
+func TestRoleChangeInOneWrite(t *testing.T) {
+	h := newUserHarness(t)
+	h.fga.add("s-acme", true, "alice", role("team-a", "member"))
+	h.fga.add("s-acme", true, "bob", role("team-a", "member"))
+	st := orgState{StoreID: "s-acme"}
+	h.run(t, "acme", &st)
+
+	h.published = nil
+	h.fga.add("s-acme", false, "alice", role("team-a", "member"))
+	h.fga.add("s-acme", true, "alice", role("team-a", "owner"))
+	h.fga.sameWrite("s-acme", 2)
+	h.fga.add("s-acme", false, "bob", role("team-a", "member"))
+	h.fga.add("s-acme", true, "bob", role("team-a", "owner"))
+	h.run(t, "acme", &st)
+	assert.Equal(t, []string{"deleted bob", "created bob"}, h.userEvents())
+	changes := 0
+	for _, e := range h.published {
+		if strings.HasPrefix(e.Type(), "io.platform-mesh.iam.membership.") {
+			changes++
+		}
+	}
+	assert.Equal(t, 4, changes, "every revoke and grant is still sent")
+
+	// The first grant of a new user in one write makes them join, once.
+	h.published = nil
+	h.fga.add("s-acme", true, "carol", role("team-a", "member"))
+	h.fga.add("s-acme", true, "carol", role("team-b", "member"))
+	h.fga.sameWrite("s-acme", 2)
+	h.run(t, "acme", &st)
+	assert.Equal(t, []string{"created carol"}, h.userEvents())
+}
+
+// A write split over two pages is read again as a whole after a crash
+// between them, so it still sends no deleted or created.
+func TestRoleChangeSplitOverPages(t *testing.T) {
+	h := newUserHarness(t)
+	for i := range pageSize - 1 {
+		h.fga.add("s-acme", true, "u"+strconv.Itoa(i), role("team-a", "member"))
+	}
+	h.fga.add("s-acme", false, "u0", role("team-a", "member"))
+	h.fga.add("s-acme", true, "u0", role("team-a", "owner"))
+	h.fga.sameWrite("s-acme", 2)
+
+	st := orgState{StoreID: "s-acme"}
+	h.failAt = 2*pageSize + 1
+	_, err := h.adapter.publishNew(context.Background(), "acme", &st)
+	require.Error(t, err)
+	assert.Empty(t, st.Token, "the first page ends inside the write")
+
+	h.published, h.failAt = nil, -1
+	h.run(t, "acme", &st)
+	users := h.userEvents()
+	assert.Len(t, users, pageSize-1, "only the first grants")
+	assert.NotContains(t, users, "deleted u0")
+	assert.Equal(t, strconv.Itoa(pageSize+1), st.Token)
 }
 
 // The created and deleted events surround the change that made them, with the
