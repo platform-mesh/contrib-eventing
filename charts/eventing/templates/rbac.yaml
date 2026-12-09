@@ -10,6 +10,21 @@ rules:
   - apiGroups: [eventing.knative.dev]
     resources: [brokers, triggers]
     verbs: [get, list, watch, create, update, patch, delete]
+  {{- if .Values.core.kubeconfigSecret }}
+  # The ingress' kcp kubeconfig, owned by the controller's Deployment. Create
+  # can't be limited by name.
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ include "eventing.ingressKCPSecret" . }}]
+    verbs: [get, update]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [{{ $controller }}]
+    verbs: [get]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

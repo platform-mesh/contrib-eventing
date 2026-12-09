@@ -6,7 +6,10 @@ SPDX-License-Identifier: Apache-2.0
 package cmd
 
 import (
+	"context"
+	"fmt"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -15,8 +18,12 @@ import (
 	"github.com/platform-mesh/contrib-eventing/internal/config"
 	"github.com/platform-mesh/contrib-eventing/internal/controller/subscription"
 	"github.com/platform-mesh/contrib-eventing/internal/delivery/knative"
+	"github.com/platform-mesh/contrib-eventing/internal/ingressidentity"
+	"github.com/platform-mesh/contrib-eventing/internal/kcpsetup"
 	pmcontext "go.platform-mesh.io/golang-commons/context"
 
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -25,6 +32,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	mcmanager "sigs.k8s.io/multicluster-runtime/pkg/manager"
 
@@ -42,6 +50,38 @@ var subscriptionControllerCmd = &cobra.Command{
 
 func init() {
 	subscriptionControllerCfg.AddFlags(subscriptionControllerCmd.Flags())
+}
+
+// addIngressIdentity keeps the ingress' own kcp identity, read-only for the
+// providers export, as a runnable of the manager, so only the leader writes
+// tokens. See internal/ingressidentity.
+func addIngressIdentity(mgr mcmanager.Manager, cfg config.SubscriptionControllerConfig, kcpCfg *rest.Config, local ctrlruntimeclient.Client, scheme *runtime.Scheme) { // coverage-ignore
+	if cfg.IngressKCPSecret == "" {
+		log.Warn().Msg("no --ingress-kcp-secret: the ingress needs another kcp kubeconfig to read EventPublishers")
+		return
+	}
+	kcp, err := ctrlruntimeclient.New(kcpCfg, ctrlruntimeclient.Options{Scheme: scheme})
+	if err != nil {
+		log.Fatal().Err(err).Msg("unable to create kcp client for the ingress' identity")
+	}
+	id := &ingressidentity.Identity{
+		KCP: kcp, KCPConfig: kcpCfg, Local: local,
+		SecretNamespace: cfg.BrokerNamespace, SecretName: cfg.IngressKCPSecret,
+		Export: kcpsetup.ProvidersExportName, EndpointSlice: cfg.ProvidersEndpointSlice,
+		Lifetime: cfg.IngressTokenLifetime, Log: log,
+	}
+	if err := mgr.GetLocalManager().Add(manager.RunnableFunc(func(ctx context.Context) error {
+		if cfg.IngressKCPSecretOwner != "" {
+			dep := &appsv1.Deployment{}
+			if err := local.Get(ctx, ctrlruntimeclient.ObjectKey{Namespace: cfg.BrokerNamespace, Name: cfg.IngressKCPSecretOwner}, dep); err != nil {
+				return fmt.Errorf("get Deployment %s, the owner of the ingress' kcp Secret: %w", cfg.IngressKCPSecretOwner, err)
+			}
+			id.Owner = &metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: dep.Name, UID: dep.UID}
+		}
+		return id.Run(ctx, time.Minute)
+	})); err != nil {
+		log.Fatal().Err(err).Msg("unable to add the ingress' identity")
+	}
 }
 
 func runSubscriptionController(_ *cobra.Command, _ []string) { // coverage-ignore
@@ -110,6 +150,7 @@ func runSubscriptionController(_ *cobra.Command, _ []string) { // coverage-ignor
 	}
 
 	startPublisher(ctx, subscriptionControllerCfg, kcpCfg, localCfg, scheme)
+	addIngressIdentity(mgr, subscriptionControllerCfg, kcpCfg, localClient, scheme)
 
 	log.Info().Msg("starting manager")
 	if err := mgr.Start(ctx); err != nil {

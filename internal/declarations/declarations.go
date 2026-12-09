@@ -76,8 +76,14 @@ func (s *Store) init() {
 }
 
 // Start watches the EventPublishers until ctx is done.
+//
+// A Store from New can be used before Start: it reports not synced until then.
 func (s *Store) Start(ctx context.Context) error {
-	s.init()
+	s.mu.Lock()
+	if s.byName == nil {
+		s.init()
+	}
+	s.mu.Unlock()
 	scheme := runtime.NewScheme()
 	utilruntime.Must(kcpapisv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(providersv1alpha1.AddToScheme(scheme))

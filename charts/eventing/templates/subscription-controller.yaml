@@ -49,6 +49,9 @@ spec:
             {{- if .Values.core.kubeconfigSecret }}
             # Tells provider workspaces from the others, for EventPublishers.
             - --core-kubeconfig=/core/kubeconfig
+            # The ingress' own kcp identity, read-only for the providers export.
+            - --ingress-kcp-secret={{ include "eventing.ingressKCPSecret" . }}
+            - --ingress-kcp-secret-owner={{ include "eventing.name" $c }}
             {{- else }}
             - --core-kubeconfig=
             {{- end }}

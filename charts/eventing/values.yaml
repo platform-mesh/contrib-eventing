@@ -7,7 +7,8 @@ image:
 # The provider kubeconfig the platform-mesh-operator copies next to the
 # ManagedProvider (<name>-provider-kubeconfig). Admin in eventing's own kcp
 # workspace only. The init container puts the eventing API there, the
-# controller watches Subscriptions with it.
+# controller watches Subscriptions with it. The ingress doesn't get it: the
+# controller writes it a read-only one into <release>-ingress-kcp.
 kcp:
   kubeconfigSecret: eventing-provider-kubeconfig
   kubeconfigKey: kubeconfig

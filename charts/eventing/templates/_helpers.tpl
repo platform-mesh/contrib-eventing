@@ -20,6 +20,11 @@ helm.sh/chart: {{ printf "%s-%s" .ctx.Chart.Name .ctx.Chart.Version | replace "+
 {{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}
 {{- end }}
 
+{{/* The ingress' own kcp kubeconfig, which the subscription controller writes. */}}
+{{- define "eventing.ingressKCPSecret" -}}
+{{ include "eventing.name" (dict "ctx" . "component" "ingress") }}-kcp
+{{- end }}
+
 {{- define "eventing.ingressURL" -}}
 http://{{ include "eventing.name" (dict "ctx" . "component" "ingress") }}.{{ .Release.Namespace }}.svc.cluster.local
 {{- end }}

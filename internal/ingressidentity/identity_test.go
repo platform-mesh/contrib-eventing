@@ -1,0 +1,242 @@
+/*
+Copyright The Platform Mesh Authors.
+SPDX-License-Identifier: Apache-2.0
+*/
+
+package ingressidentity
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"go.platform-mesh.io/golang-commons/logger/testlogger"
+
+	authenticationv1 "k8s.io/api/authentication/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+const (
+	export = "providers.eventing.platform-mesh.io"
+	host   = "https://kcp.example:6443/clusters/abc"
+)
+
+var start = time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+type env struct {
+	id       *Identity
+	kcp      ctrlruntimeclient.Client
+	local    ctrlruntimeclient.Client
+	now      time.Time
+	requests int
+	failKCP  error
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	e := &env{now: start}
+	e.kcp = fake.NewClientBuilder().WithScheme(scheme.Scheme).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c ctrlruntimeclient.WithWatch, obj ctrlruntimeclient.Object, opts ...ctrlruntimeclient.CreateOption) error {
+				if e.failKCP != nil {
+					return e.failKCP
+				}
+				if sa, ok := obj.(*corev1.ServiceAccount); ok && sa.UID == "" {
+					sa.UID = types.UID("uid-1")
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+			SubResourceCreate: func(_ context.Context, _ ctrlruntimeclient.Client, sub string, obj, subObj ctrlruntimeclient.Object, _ ...ctrlruntimeclient.SubResourceCreateOption) error {
+				require.Equal(t, "token", sub)
+				require.Equal(t, Name, obj.GetName())
+				tr := subObj.(*authenticationv1.TokenRequest)
+				e.requests++
+				tr.Status.Token = "token-" + string(rune('0'+e.requests))
+				tr.Status.ExpirationTimestamp = metav1.NewTime(e.now.Add(time.Duration(*tr.Spec.ExpirationSeconds) * time.Second))
+				return nil
+			},
+		}).Build()
+	e.local = fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+	e.id = &Identity{
+		KCP:             e.kcp,
+		KCPConfig:       &rest.Config{Host: host, TLSClientConfig: rest.TLSClientConfig{CAData: []byte("ca"), ServerName: "kcp.example"}},
+		Local:           e.local,
+		SecretNamespace: "platform-mesh-system",
+		SecretName:      "eventing-ingress-kcp",
+		Owner:           &metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "eventing-subscription-controller", UID: "dep"},
+		Export:          export,
+		EndpointSlice:   export,
+		Lifetime:        24 * time.Hour,
+		Log:             testlogger.New().HideLogOutput().Logger,
+		Now:             func() time.Time { return e.now },
+	}
+	return e
+}
+
+func (e *env) secret(t *testing.T) *corev1.Secret {
+	t.Helper()
+	s := &corev1.Secret{}
+	require.NoError(t, e.local.Get(context.Background(), ctrlruntimeclient.ObjectKey{Namespace: "platform-mesh-system", Name: "eventing-ingress-kcp"}, s))
+	return s
+}
+
+func TestReconcileCreatesIdentity(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+
+	next, err := e.id.Reconcile(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 12*time.Hour, next, "renewed half way")
+	assert.Equal(t, 1, e.requests)
+
+	role := &rbacv1.ClusterRole{}
+	require.NoError(t, e.kcp.Get(ctx, ctrlruntimeclient.ObjectKey{Name: Name}, role))
+	assert.Equal(t, e.id.Rules(), role.Rules)
+	binding := &rbacv1.ClusterRoleBinding{}
+	require.NoError(t, e.kcp.Get(ctx, ctrlruntimeclient.ObjectKey{Name: Name}, binding))
+	assert.Equal(t, rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: Name}, binding.RoleRef)
+	assert.Equal(t, []rbacv1.Subject{{Kind: "ServiceAccount", Namespace: Namespace, Name: Name}}, binding.Subjects)
+
+	s := e.secret(t)
+	assert.Equal(t, "token-1", string(s.Data[TokenKey]))
+	assert.Equal(t, start.Add(24*time.Hour).Format(time.RFC3339), s.Annotations[ExpiresAnnotation])
+	assert.Equal(t, "uid-1", s.Annotations[ServiceAccountAnnotation])
+	assert.Equal(t, "eventing-subscription-controller", s.OwnerReferences[0].Name)
+
+	// The kubeconfig reaches the workspace with the token from the file next
+	// to it, wherever the Secret is mounted.
+	dir := t.TempDir()
+	for k, v := range s.Data {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, k), v, 0o600))
+	}
+	cfg, err := clientcmd.BuildConfigFromFlags("", filepath.Join(dir, KubeconfigKey))
+	require.NoError(t, err)
+	assert.Equal(t, host, cfg.Host)
+	assert.Equal(t, filepath.Join(dir, TokenKey), cfg.BearerTokenFile)
+	assert.Equal(t, []byte("ca"), cfg.CAData)
+	assert.Equal(t, "kcp.example", cfg.ServerName)
+}
+
+func TestRulesOnlyReadTheExport(t *testing.T) {
+	e := newEnv(t)
+	for _, r := range e.id.Rules() {
+		assert.Equal(t, []string{"apis.kcp.io"}, r.APIGroups)
+		for _, v := range r.Verbs {
+			assert.Contains(t, []string{"get", "list", "watch"}, v)
+		}
+		if r.Resources[0] == "apiexports/content" {
+			assert.Equal(t, []string{export}, r.ResourceNames)
+		}
+	}
+}
+
+func TestReconcileRenewsHalfWay(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	_, err := e.id.Reconcile(ctx)
+	require.NoError(t, err)
+
+	e.now = start.Add(11 * time.Hour)
+	next, err := e.id.Reconcile(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, time.Hour, next)
+	assert.Equal(t, 1, e.requests, "not due yet")
+
+	e.now = start.Add(12 * time.Hour)
+	next, err = e.id.Reconcile(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 12*time.Hour, next)
+	assert.Equal(t, 2, e.requests)
+	assert.Equal(t, "token-2", string(e.secret(t).Data[TokenKey]))
+}
+
+func TestReconcileRenewsWhenTheLifetimeShrinks(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	_, err := e.id.Reconcile(ctx)
+	require.NoError(t, err)
+
+	e.id.Lifetime = 10 * time.Minute
+	next, err := e.id.Reconcile(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, e.requests, "the 24h token outlives the new lifetime")
+	assert.Equal(t, 5*time.Minute, next)
+	assert.Equal(t, start.Add(10*time.Minute).Format(time.RFC3339), e.secret(t).Annotations[ExpiresAnnotation])
+}
+
+func TestReconcileRenewsWhenTheSecretIsStale(t *testing.T) {
+	for name, change := range map[string]func(*corev1.Secret){
+		"new ServiceAccount": func(s *corev1.Secret) { s.Annotations[ServiceAccountAnnotation] = "old" },
+		"other kubeconfig":   func(s *corev1.Secret) { s.Data[KubeconfigKey] = []byte("old") },
+		"no token":           func(s *corev1.Secret) { delete(s.Data, TokenKey) },
+		"bad expiry":         func(s *corev1.Secret) { s.Annotations[ExpiresAnnotation] = "soon" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			ctx := context.Background()
+			_, err := e.id.Reconcile(ctx)
+			require.NoError(t, err)
+			s := e.secret(t)
+			change(s)
+			require.NoError(t, e.local.Update(ctx, s))
+
+			_, err = e.id.Reconcile(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, 2, e.requests)
+			assert.Equal(t, "token-2", string(e.secret(t).Data[TokenKey]))
+		})
+	}
+}
+
+func TestReconcileKeepsRulesCurrent(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	require.NoError(t, e.kcp.Create(ctx, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: Name},
+		Rules:      []rbacv1.PolicyRule{{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}}},
+	}))
+	_, err := e.id.Reconcile(ctx)
+	require.NoError(t, err)
+	role := &rbacv1.ClusterRole{}
+	require.NoError(t, e.kcp.Get(ctx, ctrlruntimeclient.ObjectKey{Name: Name}, role))
+	assert.Equal(t, e.id.Rules(), role.Rules)
+}
+
+func TestReconcileErrors(t *testing.T) {
+	e := newEnv(t)
+	e.failKCP = errors.New("kcp is down")
+	_, err := e.id.Reconcile(context.Background())
+	assert.ErrorContains(t, err, "kcp is down")
+
+	e = newEnv(t)
+	e.id.KCPConfig = &rest.Config{Host: host, TLSClientConfig: rest.TLSClientConfig{CAFile: filepath.Join(t.TempDir(), "missing")}}
+	_, err = e.id.Reconcile(context.Background())
+	assert.ErrorContains(t, err, "read the kcp CA")
+}
+
+func TestKubeconfigReadsCAFile(t *testing.T) {
+	e := newEnv(t)
+	ca := filepath.Join(t.TempDir(), "ca.crt")
+	require.NoError(t, os.WriteFile(ca, []byte("from file"), 0o600))
+	e.id.KCPConfig = &rest.Config{Host: host, TLSClientConfig: rest.TLSClientConfig{CAFile: ca}}
+	data, err := e.id.kubeconfig()
+	require.NoError(t, err)
+	cfg, err := clientcmd.Load(data)
+	require.NoError(t, err)
+	assert.Equal(t, []byte("from file"), cfg.Clusters["kcp"].CertificateAuthorityData)
+}

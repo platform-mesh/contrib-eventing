@@ -73,6 +73,18 @@ Each link in the chain only trusts the link before it:
 | Platform operator | The sink allowlist, plain http, the denied namespaces, the route | They own the cluster |
 | Event data | Nothing | Nobody checks what a provider puts in `data` |
 
+### What each component holds in kcp
+
+The ingress is the one component reachable from outside, so it holds the least.
+
+| Component | kcp identity | May |
+| --- | --- | --- |
+| Subscription controller, its `kcp-setup` init container | The provider kubeconfig the operator writes for the ManagedProvider | Everything in eventing's own workspace, nothing elsewhere |
+| Ingress | Its own ServiceAccount `contrib-eventing-ingress` in eventing's workspace, Secret `<release>-ingress-kcp` | Read the providers export's endpoint slice and its content (`apiexports/content`, get, list, watch). No Subscriptions, no APIExports, no Secrets, no writes |
+| Ingress, OpenFGA adapter, subscription controller | The `core.platform-mesh.io` connection, read-only | Read bindings and AccountInfos |
+
+The subscription controller keeps the ingress' identity: it creates the ServiceAccount, its ClusterRole and binding, and writes a token valid for 24 hours with a kubeconfig into the Secret, which its Deployment owns. It renews the token half way, and resets the role if someone widened it. The kubeconfig reads the token from the file next to it, so the ingress picks up a new one without a restart. Until the Secret is there, on a new install, the ingress answers providers with 503.
+
 Eventing also has to trust whoever can change the cluster itself, such as Flux, cluster admins and anyone who can create pods in eventing's namespace. See [what is still open](#what-is-still-open).
 
 ## 1. Reaching the ingress
