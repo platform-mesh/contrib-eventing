@@ -80,7 +80,7 @@ The ingress is the one component reachable from outside, so it holds the least.
 | Component | kcp identity | May |
 | --- | --- | --- |
 | Subscription controller, its `kcp-setup` init container | The provider kubeconfig the operator writes for the ManagedProvider | Everything in eventing's own workspace, nothing elsewhere |
-| Ingress | Its own ServiceAccount `contrib-eventing-ingress` in eventing's workspace, Secret `<release>-ingress-kcp` | Read the providers export's endpoint slice and its content (`apiexports/content`, get, list, watch). No Subscriptions, no APIExports, no Secrets, no writes |
+| Ingress | Its own ServiceAccount `contrib-eventing-ingress` in eventing's workspace, Secret `<release>-ingress-kcp` | Read the providers export's endpoint slice and its content (`apiexports/content`, get, list, watch), and the `EventTypeClaims`. No Subscriptions, no APIExports, no Secrets, no writes |
 | Ingress, OpenFGA adapter, subscription controller | The `core.platform-mesh.io` connection, read-only | Read bindings and AccountInfos |
 
 The subscription controller keeps the ingress' identity: it creates the ServiceAccount, its ClusterRole and binding, and writes a token valid for 24 hours with a kubeconfig into the Secret. The chart creates that Secret empty, so the controller may only get and update it, not create Secrets, and helm removes it on uninstall. It renews the token half way through the life kcp gave it, which may be shorter than asked for, at most every 30 seconds, and resets the role if someone widened it. The kubeconfig reads the token from the file next to it, so the ingress picks up a new one without a restart. Until the Secret is there, on a new install, the ingress answers providers with 503.

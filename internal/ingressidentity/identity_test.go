@@ -145,7 +145,12 @@ func TestReconcileCreatesIdentity(t *testing.T) {
 func TestRulesOnlyReadTheExport(t *testing.T) {
 	e := newEnv(t)
 	for _, r := range e.id.Rules() {
-		assert.Equal(t, []string{"apis.kcp.io"}, r.APIGroups)
+		if r.Resources[0] == "eventtypeclaims" {
+			assert.Equal(t, []string{"eventing.platform-mesh.io"}, r.APIGroups)
+		} else {
+			assert.Equal(t, []string{"apis.kcp.io"}, r.APIGroups)
+		}
+		assert.Len(t, r.Resources, 1)
 		for _, v := range r.Verbs {
 			assert.Contains(t, []string{"get", "list", "watch"}, v)
 		}

@@ -82,8 +82,8 @@ type Identity struct {
 }
 
 // Rules are all the ingress may do in eventing's workspace: find the virtual
-// workspace of the providers export, and read through it. Nothing else, not
-// even read anything else in the workspace.
+// workspace of the providers export, read through it, and read who owns which
+// event type. Nothing else, not even read anything else in the workspace.
 func (i *Identity) Rules() []rbacv1.PolicyRule {
 	return []rbacv1.PolicyRule{
 		{
@@ -104,6 +104,11 @@ func (i *Identity) Rules() []rbacv1.PolicyRule {
 			Resources:     []string{"apiexports/content"},
 			ResourceNames: []string{i.Export},
 			Verbs:         []string{"get", "list", "watch"},
+		},
+		{
+			APIGroups: []string{"eventing.platform-mesh.io"},
+			Resources: []string{"eventtypeclaims"},
+			Verbs:     []string{"get", "list", "watch"},
 		},
 	}
 }
