@@ -8,7 +8,9 @@ SPDX-License-Identifier: Apache-2.0
 // component reachable from outside the cluster, so it must not hold the admin
 // kubeconfig of eventing's workspace. The subscription controller, which does,
 // keeps a ServiceAccount in that workspace that may only read the export, and
-// writes a short-lived token for it into a Secret the ingress mounts.
+// writes a short-lived token for it into a Secret the ingress mounts. The
+// chart creates that Secret empty, so the controller needs no right to create
+// Secrets, and helm removes it on uninstall.
 //
 // The Secret has the layout of the platform-mesh-operator's connection
 // Secrets: kubeconfig, whose user reads the token from the file next to it,
@@ -63,10 +65,9 @@ type Identity struct {
 	KCPConfig *rest.Config
 	// Local writes the Secret in the runtime cluster.
 	Local ctrlruntimeclient.Client
-	// SecretNamespace and SecretName are the Secret the ingress mounts.
+	// SecretNamespace and SecretName are the Secret the ingress mounts. It
+	// must exist; the controller only fills it in.
 	SecretNamespace, SecretName string
-	// Owner, if set, owns the Secret, so it goes when eventing does.
-	Owner *metav1.OwnerReference
 	// Export is the providers export, EndpointSlice its APIExportEndpointSlice.
 	Export, EndpointSlice string
 	// Lifetime is how long a token is valid. It is renewed at half of it.
@@ -134,34 +135,27 @@ func (i *Identity) Reconcile(ctx context.Context) (time.Duration, error) {
 	}
 
 	secret := &corev1.Secret{}
-	err = i.Local.Get(ctx, ctrlruntimeclient.ObjectKey{Namespace: i.SecretNamespace, Name: i.SecretName}, secret)
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err := i.Local.Get(ctx, ctrlruntimeclient.ObjectKey{Namespace: i.SecretNamespace, Name: i.SecretName}, secret); err != nil {
+		if apierrors.IsNotFound(err) {
+			return 0, fmt.Errorf("the Secret %s/%s is missing; the chart creates it", i.SecretNamespace, i.SecretName)
+		}
 		return 0, fmt.Errorf("get Secret %s/%s: %w", i.SecretNamespace, i.SecretName, err)
 	}
-	if err == nil {
-		if due, ok := i.due(secret, sa, kubeconfig); ok {
-			return due, nil
-		}
+	if due, ok := i.due(secret, sa, kubeconfig); ok {
+		return due, nil
 	}
 
 	token, expires, err := i.requestToken(ctx, sa)
 	if err != nil {
 		return 0, err
 	}
-	secret = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: i.SecretNamespace, Name: i.SecretName}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, i.Local, secret, func() error {
-		if secret.Annotations == nil {
-			secret.Annotations = map[string]string{}
-		}
-		secret.Annotations[ExpiresAnnotation] = expires.UTC().Format(time.RFC3339)
-		secret.Annotations[ServiceAccountAnnotation] = string(sa.UID)
-		if i.Owner != nil {
-			secret.OwnerReferences = []metav1.OwnerReference{*i.Owner}
-		}
-		secret.Type = corev1.SecretTypeOpaque
-		secret.Data = map[string][]byte{KubeconfigKey: kubeconfig, TokenKey: []byte(token)}
-		return nil
-	}); err != nil {
+	if secret.Annotations == nil {
+		secret.Annotations = map[string]string{}
+	}
+	secret.Annotations[ExpiresAnnotation] = expires.UTC().Format(time.RFC3339)
+	secret.Annotations[ServiceAccountAnnotation] = string(sa.UID)
+	secret.Data = map[string][]byte{KubeconfigKey: kubeconfig, TokenKey: []byte(token)}
+	if err := i.Local.Update(ctx, secret); err != nil {
 		return 0, fmt.Errorf("write Secret %s/%s: %w", i.SecretNamespace, i.SecretName, err)
 	}
 	i.Log.Info().Str("secret", i.SecretNamespace+"/"+i.SecretName).Time("expires", expires).Msg("renewed the ingress' kcp token")

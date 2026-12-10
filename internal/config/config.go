@@ -44,11 +44,10 @@ type SubscriptionControllerConfig struct {
 
 	// IngressKCPSecret is the Secret in BrokerNamespace the controller writes
 	// the ingress' own kcp kubeconfig into, read-only for the providers
-	// export. Empty turns it off. IngressKCPSecretOwner is the Deployment
-	// that owns it, IngressTokenLifetime how long its token is valid.
-	IngressKCPSecret      string
-	IngressKCPSecretOwner string
-	IngressTokenLifetime  time.Duration
+	// export. The chart creates it. Empty turns it off.
+	// IngressTokenLifetime is how long its token is valid.
+	IngressKCPSecret     string
+	IngressTokenLifetime time.Duration
 }
 
 // builtinProviderDeniedNamespaces are shared with the platform: anyone who can
@@ -96,8 +95,7 @@ func (c *SubscriptionControllerConfig) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&c.CoreEndpointSlice, "core-endpointslice", c.CoreEndpointSlice, "APIExportEndpointSlice of the core export")
 	fs.StringVar(&c.IngressURL, "ingress-url", c.IngressURL, "where providers post events, for the status of their EventPublishers")
 	fs.StringSliceVar(&c.ProviderDeniedNamespaces, "provider-denied-namespaces", c.ProviderDeniedNamespaces, deniedNamespacesUsage)
-	fs.StringVar(&c.IngressKCPSecret, "ingress-kcp-secret", c.IngressKCPSecret, "Secret to write the ingress' read-only kcp kubeconfig into; empty turns it off")
-	fs.StringVar(&c.IngressKCPSecretOwner, "ingress-kcp-secret-owner", c.IngressKCPSecretOwner, "Deployment in the broker namespace that owns that Secret; empty leaves it without owner")
+	fs.StringVar(&c.IngressKCPSecret, "ingress-kcp-secret", c.IngressKCPSecret, "existing Secret to write the ingress' read-only kcp kubeconfig into; empty turns it off")
 	fs.DurationVar(&c.IngressTokenLifetime, "ingress-token-lifetime", c.IngressTokenLifetime, "how long the ingress' kcp token is valid; it is renewed at half of it")
 }
 

@@ -7,7 +7,6 @@ package cmd
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -22,8 +21,6 @@ import (
 	"github.com/platform-mesh/contrib-eventing/internal/kcpsetup"
 	pmcontext "go.platform-mesh.io/golang-commons/context"
 
-	appsv1 "k8s.io/api/apps/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -71,13 +68,6 @@ func addIngressIdentity(mgr mcmanager.Manager, cfg config.SubscriptionController
 		Lifetime: cfg.IngressTokenLifetime, Log: log,
 	}
 	if err := mgr.GetLocalManager().Add(manager.RunnableFunc(func(ctx context.Context) error {
-		if cfg.IngressKCPSecretOwner != "" {
-			dep := &appsv1.Deployment{}
-			if err := local.Get(ctx, ctrlruntimeclient.ObjectKey{Namespace: cfg.BrokerNamespace, Name: cfg.IngressKCPSecretOwner}, dep); err != nil {
-				return fmt.Errorf("get Deployment %s, the owner of the ingress' kcp Secret: %w", cfg.IngressKCPSecretOwner, err)
-			}
-			id.Owner = &metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: dep.Name, UID: dep.UID}
-		}
 		return id.Run(ctx, time.Minute)
 	})); err != nil {
 		log.Fatal().Err(err).Msg("unable to add the ingress' identity")

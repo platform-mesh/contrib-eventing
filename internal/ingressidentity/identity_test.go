@@ -71,14 +71,17 @@ func newEnv(t *testing.T) *env {
 				return nil
 			},
 		}).Build()
-	e.local = fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
+	// The chart creates the Secret empty.
+	e.local = fake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "platform-mesh-system", Name: "eventing-ingress-kcp", Labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"}},
+		Type:       corev1.SecretTypeOpaque,
+	}).Build()
 	e.id = &Identity{
 		KCP:             e.kcp,
 		KCPConfig:       &rest.Config{Host: host, TLSClientConfig: rest.TLSClientConfig{CAData: []byte("ca"), ServerName: "kcp.example"}},
 		Local:           e.local,
 		SecretNamespace: "platform-mesh-system",
 		SecretName:      "eventing-ingress-kcp",
-		Owner:           &metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "eventing-subscription-controller", UID: "dep"},
 		Export:          export,
 		EndpointSlice:   export,
 		Lifetime:        24 * time.Hour,
@@ -116,7 +119,7 @@ func TestReconcileCreatesIdentity(t *testing.T) {
 	assert.Equal(t, "token-1", string(s.Data[TokenKey]))
 	assert.Equal(t, start.Add(24*time.Hour).Format(time.RFC3339), s.Annotations[ExpiresAnnotation])
 	assert.Equal(t, "uid-1", s.Annotations[ServiceAccountAnnotation])
-	assert.Equal(t, "eventing-subscription-controller", s.OwnerReferences[0].Name)
+	assert.Equal(t, "Helm", s.Labels["app.kubernetes.io/managed-by"], "what the chart set stays")
 
 	// The kubeconfig reaches the workspace with the token from the file next
 	// to it, wherever the Secret is mounted.
@@ -201,6 +204,14 @@ func TestReconcileRenewsWhenTheSecretIsStale(t *testing.T) {
 			assert.Equal(t, "token-2", string(e.secret(t).Data[TokenKey]))
 		})
 	}
+}
+
+func TestReconcileNeedsTheSecret(t *testing.T) {
+	e := newEnv(t)
+	require.NoError(t, e.local.Delete(context.Background(), e.secret(t)))
+	_, err := e.id.Reconcile(context.Background())
+	assert.ErrorContains(t, err, "the chart creates it")
+	assert.Zero(t, e.requests, "no token for a Secret that isn't there")
 }
 
 func TestReconcileKeepsRulesCurrent(t *testing.T) {
