@@ -25,9 +25,17 @@ const (
 	TypeUserCreated       = "io.platform-mesh.iam.user.created.v1alpha1"
 	TypeUserDeleted       = "io.platform-mesh.iam.user.deleted.v1alpha1"
 
+	// ReservedTypePrefix is for the platform's own events. Providers can't send
+	// types that start with it.
+	ReservedTypePrefix = "io.platform-mesh."
+
 	// OrgExtension carries the org name, so subscribers can filter without
 	// reading the payload.
 	OrgExtension = "pmorg"
+	// AccountExtension carries the account id of provider events that are for
+	// one account, the same value as accountId in the membership events. The
+	// account must belong to pmorg.
+	AccountExtension = "pmaccount"
 )
 
 // User identifies a person the way Platform Mesh does: by the value of the
@@ -110,6 +118,12 @@ const (
 // originClusterId and name.
 func AccountID(cluster, name string) string {
 	return cluster + "/" + name
+}
+
+// ProviderSource is the source the ingress sets on every event of a provider:
+// the provider's workspace and its APIExport. Providers can't choose it.
+func ProviderSource(cluster, apiExport string) string {
+	return "platform-mesh.io/providers/" + cluster + "/" + apiExport
 }
 
 // MembershipChanged builds a granted or revoked event. changeKey identifies the

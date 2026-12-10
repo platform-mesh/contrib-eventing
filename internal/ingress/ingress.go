@@ -9,8 +9,11 @@ SPDX-License-Identifier: Apache-2.0
 package ingress
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -25,6 +28,29 @@ import (
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// MaxEventBytes caps the body of an event. NATS JetStream, behind the broker,
+// takes about 1 MiB per message by default, so a larger event couldn't be
+// delivered anyway; reading it whole could take the ingress down, and the
+// adapters' events with it.
+const MaxEventBytes = 1 << 20
+
+// readBody reads the body, up to MaxEventBytes, so a too large event is turned
+// away before it is parsed. It answers 413 for one, and reports false.
+func readBody(w http.ResponseWriter, r *http.Request) bool {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxEventBytes))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, fmt.Sprintf("an event may have at most %d bytes", MaxEventBytes), http.StatusRequestEntityTooLarge)
+			return false
+		}
+		http.Error(w, "reading the event failed", http.StatusBadRequest)
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	return true
+}
+
 // Authenticator returns the user a bearer token belongs to.
 type Authenticator interface {
 	Authenticate(ctx context.Context, token string) (string, error)
@@ -32,9 +58,13 @@ type Authenticator interface {
 
 type Handler struct {
 	Auth Authenticator
-	// Publishers may send events for any org. For now these are the platform's
-	// own adapters; providers publishing for their orgs come later.
+	// Publishers may send events for any org, to /. These are the platform's
+	// own adapters. Providers publish at /providers/<cluster>/<name> instead,
+	// see Providers.
 	Publishers []string
+	// Providers is what the ingress needs to accept provider events. Without
+	// it /providers/ answers 404.
+	Providers *Providers
 	// Forward hands an accepted event to the broker.
 	Forward func(ctx context.Context, e cloudevents.Event) error
 	Log     *logger.Logger
@@ -45,15 +75,20 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "only POST", http.StatusMethodNotAllowed)
 		return
 	}
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if !ok || token == "" {
-		http.Error(w, "missing bearer token", http.StatusUnauthorized)
+	provider, isProvider := strings.CutPrefix(r.URL.Path, providersPath)
+	if isProvider && h.Providers == nil {
+		http.NotFound(w, r)
 		return
 	}
-	sender, err := h.Auth.Authenticate(r.Context(), token)
-	if err != nil {
-		h.Log.Info().Err(err).Msg("rejected unauthenticated request")
-		http.Error(w, "invalid token", http.StatusUnauthorized)
+	sender, ok := h.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if !readBody(w, r) {
+		return
+	}
+	if isProvider {
+		h.serveProvider(w, r, sender, provider)
 		return
 	}
 	if !slices.Contains(h.Publishers, sender) {
@@ -80,6 +115,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Log.Info().Str("sender", sender).Str("org", org).Str("type", e.Type()).Str("id", e.ID()).Msg("forwarded")
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// authenticate answers the request itself if the sender has no valid token.
+func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (string, bool) {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || token == "" {
+		http.Error(w, "missing bearer token", http.StatusUnauthorized)
+		return "", false
+	}
+	sender, err := h.Auth.Authenticate(r.Context(), token)
+	if err != nil {
+		h.Log.Info().Err(err).Msg("rejected unauthenticated request")
+		http.Error(w, "invalid token", http.StatusUnauthorized)
+		return "", false
+	}
+	return sender, true
 }
 
 // TokenReviewer authenticates Kubernetes ServiceAccount tokens that were
