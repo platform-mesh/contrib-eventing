@@ -45,6 +45,8 @@ type env struct {
 	now      time.Time
 	requests int
 	failKCP  error
+	// maxLifetime, if set, is the longest token kcp hands out.
+	maxLifetime time.Duration
 }
 
 func newEnv(t *testing.T) *env {
@@ -67,7 +69,11 @@ func newEnv(t *testing.T) *env {
 				tr := subObj.(*authenticationv1.TokenRequest)
 				e.requests++
 				tr.Status.Token = "token-" + string(rune('0'+e.requests))
-				tr.Status.ExpirationTimestamp = metav1.NewTime(e.now.Add(time.Duration(*tr.Spec.ExpirationSeconds) * time.Second))
+				lifetime := time.Duration(*tr.Spec.ExpirationSeconds) * time.Second
+				if e.maxLifetime > 0 {
+					lifetime = min(lifetime, e.maxLifetime)
+				}
+				tr.Status.ExpirationTimestamp = metav1.NewTime(e.now.Add(lifetime))
 				return nil
 			},
 		}).Build()
@@ -117,6 +123,7 @@ func TestReconcileCreatesIdentity(t *testing.T) {
 
 	s := e.secret(t)
 	assert.Equal(t, "token-1", string(s.Data[TokenKey]))
+	assert.Equal(t, start.Format(time.RFC3339), s.Annotations[IssuedAnnotation])
 	assert.Equal(t, start.Add(24*time.Hour).Format(time.RFC3339), s.Annotations[ExpiresAnnotation])
 	assert.Equal(t, "uid-1", s.Annotations[ServiceAccountAnnotation])
 	assert.Equal(t, "Helm", s.Labels["app.kubernetes.io/managed-by"], "what the chart set stays")
@@ -182,12 +189,41 @@ func TestReconcileRenewsWhenTheLifetimeShrinks(t *testing.T) {
 	assert.Equal(t, start.Add(10*time.Minute).Format(time.RFC3339), e.secret(t).Annotations[ExpiresAnnotation])
 }
 
+func TestReconcileShorterTokenThanAskedFor(t *testing.T) {
+	e := newEnv(t)
+	e.maxLifetime = time.Hour
+	ctx := context.Background()
+
+	next, err := e.id.Reconcile(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 30*time.Minute, next, "half of the hour kcp gave, not of the 24h asked for")
+
+	e.now = start.Add(time.Minute)
+	next, err = e.id.Reconcile(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 1, e.requests, "the token isn't due again at once")
+	assert.Equal(t, 29*time.Minute, next)
+
+	e.now = start.Add(30 * time.Minute)
+	_, err = e.id.Reconcile(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 2, e.requests)
+}
+
+func TestWait(t *testing.T) {
+	assert.Equal(t, minWait, wait(0, time.Minute), "a token due at once waits minWait")
+	assert.Equal(t, minWait, wait(-time.Hour, time.Minute))
+	assert.Equal(t, 45*time.Second, wait(45*time.Second, time.Minute))
+	assert.Equal(t, time.Minute, wait(time.Hour, time.Minute), "looks again every interval")
+}
+
 func TestReconcileRenewsWhenTheSecretIsStale(t *testing.T) {
 	for name, change := range map[string]func(*corev1.Secret){
 		"new ServiceAccount": func(s *corev1.Secret) { s.Annotations[ServiceAccountAnnotation] = "old" },
 		"other kubeconfig":   func(s *corev1.Secret) { s.Data[KubeconfigKey] = []byte("old") },
 		"no token":           func(s *corev1.Secret) { delete(s.Data, TokenKey) },
 		"bad expiry":         func(s *corev1.Secret) { s.Annotations[ExpiresAnnotation] = "soon" },
+		"no issue time":      func(s *corev1.Secret) { delete(s.Annotations, IssuedAnnotation) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)

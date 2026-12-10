@@ -52,6 +52,9 @@ const (
 
 	// ExpiresAnnotation is when the token in the Secret expires, RFC 3339.
 	ExpiresAnnotation = "eventing.platform-mesh.io/token-expires"
+	// IssuedAnnotation is when it was requested, RFC 3339. kcp may give a
+	// token a shorter life than asked for; the renewal goes by the real one.
+	IssuedAnnotation = "eventing.platform-mesh.io/token-issued"
 	// ServiceAccountAnnotation is the UID of the ServiceAccount the token is
 	// for. A ServiceAccount made anew invalidates its old tokens.
 	ServiceAccountAnnotation = "eventing.platform-mesh.io/service-account-uid"
@@ -70,7 +73,8 @@ type Identity struct {
 	SecretNamespace, SecretName string
 	// Export is the providers export, EndpointSlice its APIExportEndpointSlice.
 	Export, EndpointSlice string
-	// Lifetime is how long a token is valid. It is renewed at half of it.
+	// Lifetime is how long a token is asked to be valid. It is renewed half
+	// way through the life kcp gave it.
 	Lifetime time.Duration
 	Log      *logger.Logger
 	// Now is time.Now, for tests.
@@ -104,16 +108,25 @@ func (i *Identity) Rules() []rbacv1.PolicyRule {
 	}
 }
 
+// minWait is the least time between two reconciles, so a token that is due
+// at once, whatever the reason, can't make Run ask kcp for tokens in a loop.
+const minWait = 30 * time.Second
+
+// wait is how long Run waits for the next reconcile.
+func wait(next, interval time.Duration) time.Duration {
+	return max(min(next, interval), minWait)
+}
+
 // Run reconciles until ctx is done: at once, then when the token is due, at
-// least every interval.
+// least every interval, and at most every minWait.
 func (i *Identity) Run(ctx context.Context, interval time.Duration) error { // coverage-ignore
 	for {
 		next, err := i.Reconcile(ctx)
 		if err != nil {
 			i.Log.Error().Err(err).Msg("unable to keep the ingress' kcp identity")
-			next = 30 * time.Second
+			next = minWait
 		}
-		next = min(next, interval)
+		next = wait(next, interval)
 		select {
 		case <-ctx.Done():
 			return nil
@@ -145,6 +158,7 @@ func (i *Identity) Reconcile(ctx context.Context) (time.Duration, error) {
 		return due, nil
 	}
 
+	issued := i.now()
 	token, expires, err := i.requestToken(ctx, sa)
 	if err != nil {
 		return 0, err
@@ -152,6 +166,7 @@ func (i *Identity) Reconcile(ctx context.Context) (time.Duration, error) {
 	if secret.Annotations == nil {
 		secret.Annotations = map[string]string{}
 	}
+	secret.Annotations[IssuedAnnotation] = issued.UTC().Format(time.RFC3339)
 	secret.Annotations[ExpiresAnnotation] = expires.UTC().Format(time.RFC3339)
 	secret.Annotations[ServiceAccountAnnotation] = string(sa.UID)
 	secret.Data = map[string][]byte{KubeconfigKey: kubeconfig, TokenKey: []byte(token)}
@@ -159,7 +174,12 @@ func (i *Identity) Reconcile(ctx context.Context) (time.Duration, error) {
 		return 0, fmt.Errorf("write Secret %s/%s: %w", i.SecretNamespace, i.SecretName, err)
 	}
 	i.Log.Info().Str("secret", i.SecretNamespace+"/"+i.SecretName).Time("expires", expires).Msg("renewed the ingress' kcp token")
-	return i.renewAt(expires).Sub(i.now()), nil
+	// issued is taken before the request, so the life always looks a little
+	// shorter; only a real cut is worth a warning.
+	if lifetime := expires.Sub(issued); lifetime < i.Lifetime-time.Minute {
+		i.Log.Warn().Dur("asked", i.Lifetime).Dur("got", lifetime).Msg("kcp gave the ingress' token a shorter life than asked for")
+	}
+	return renewAt(issued, expires).Sub(i.now()), nil
 }
 
 // due reports when the token in the Secret needs renewing, and false if it
@@ -167,6 +187,10 @@ func (i *Identity) Reconcile(ctx context.Context) (time.Duration, error) {
 func (i *Identity) due(secret *corev1.Secret, sa *corev1.ServiceAccount, kubeconfig []byte) (time.Duration, bool) {
 	if secret.Annotations[ServiceAccountAnnotation] != string(sa.UID) ||
 		string(secret.Data[KubeconfigKey]) != string(kubeconfig) || len(secret.Data[TokenKey]) == 0 {
+		return 0, false
+	}
+	issued, err := time.Parse(time.RFC3339, secret.Annotations[IssuedAnnotation])
+	if err != nil {
 		return 0, false
 	}
 	expires, err := time.Parse(time.RFC3339, secret.Annotations[ExpiresAnnotation])
@@ -177,13 +201,13 @@ func (i *Identity) due(secret *corev1.Secret, sa *corev1.ServiceAccount, kubecon
 	if expires.After(i.now().Add(i.Lifetime)) {
 		return 0, false
 	}
-	left := i.renewAt(expires).Sub(i.now())
+	left := renewAt(issued, expires).Sub(i.now())
 	return left, left > 0
 }
 
-// renewAt is half way through the token's life, as the Secret says it.
-func (i *Identity) renewAt(expires time.Time) time.Time {
-	return expires.Add(-i.Lifetime / 2)
+// renewAt is half way through the life the token got.
+func renewAt(issued, expires time.Time) time.Time {
+	return issued.Add(expires.Sub(issued) / 2)
 }
 
 func (i *Identity) now() time.Time {
