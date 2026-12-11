@@ -41,7 +41,8 @@ More detail: [architecture](docs/architecture.md), [event contract](docs/contrac
   included) or leaves it (their last role removed), read from OpenFGA.
 - Subscriptions for platform admins, covering all orgs or some of them, with
   retries, timeouts and dead letter sinks. Sinks must be on the platform
-  operator's allowlist.
+  operator's allowlist. A Subscription can reshape its events into the
+  subscriber's own format with a JSONata expression (experimental).
 - Events are stored in NATS JetStream before delivery, so restarts lose nothing.
 
 What comes after is in the [roadmap](docs/roadmap.md).
@@ -122,21 +123,23 @@ How to subscribe is in
 ### Removing eventing
 
 Deleting the `ManagedProvider` uninstalls the chart, but not everything goes
-with it. The controller creates the Broker `default` in `platform-mesh-system`
-and a Trigger per Subscription itself, so they stay, and so do the workspace
-and the Subscriptions unless `cleanupOnDelete` is true. The chart keeps its
-NetworkPolicies in `knative-eventing` on uninstall, because without them any
-pod could send events straight to the Broker and every remaining subscriber
-would get them. To remove eventing completely, in this order:
+with it. The controller creates the Broker `default` in `platform-mesh-system`,
+a Trigger per Subscription and an EventTransform per transform itself, so they
+stay, and so do the workspace and the Subscriptions unless `cleanupOnDelete` is
+true. The chart keeps its NetworkPolicies on uninstall, because without them
+any pod could send events straight to the Broker or a transform, and
+subscribers would get them. To remove eventing completely, in this order:
 
 1. Delete the Subscriptions in eventing's workspace. The controller removes
-   their Triggers. With `cleanupOnDelete: true` this has to come first,
+   their Triggers and transforms. With `cleanupOnDelete: true` this has to come first,
    otherwise the Subscriptions' finalizer blocks the workspace deletion.
 2. Delete the `ManagedProvider`.
 3. Delete the Broker and wait until it is gone:
    `kubectl -n platform-mesh-system delete broker default`.
-4. Only then delete the NetworkPolicies:
-   `kubectl -n knative-eventing delete networkpolicy -l app.kubernetes.io/name=eventing,app.kubernetes.io/instance=eventing`.
+4. Only then delete the NetworkPolicies, in `knative-eventing` and
+   `platform-mesh-system`:
+   `kubectl -n knative-eventing delete networkpolicy -l app.kubernetes.io/name=eventing,app.kubernetes.io/instance=eventing`,
+   then the same with `-n platform-mesh-system`.
 5. What else is left: the adapters' state ConfigMaps
    (`eventing-*-adapter-state`) and the core connection.
 

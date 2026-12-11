@@ -10,7 +10,7 @@ Eventing tells other systems when something changes in the platform, so they don
 - **Events.** Every event has the same shape: a type, an id, the org it belongs to, and the data (CloudEvents over HTTP, see the [contract](contract.md)).
 - **Ingress.** All events enter through one front door. It checks who is sending before it accepts anything (Kubernetes token review, behind the platform's Gateway).
 - **Broker.** The broker stores each event before it says "accepted", so a restart loses nothing (Knative Eventing with a NATS JetStream channel). It keeps events for a day.
-- **Subscriptions.** A platform admin declares which event types go to which URL, optionally limited to some orgs (a kcp API). A controller turns each one into a delivery rule in the broker (a Knative Trigger).
+- **Subscriptions.** A platform admin declares which event types go to which URL, optionally limited to some orgs and reshaped into the subscriber's format (a kcp API). A controller turns each one into a delivery rule in the broker (a Knative Trigger), and a transform into a small service between the rule and the URL (a Knative EventTransform).
 - **Delivery.** The broker sends every event to each matching subscriber with an HTTP POST. If the subscriber fails, it retries with growing pauses, then hands the event to a dead letter address if one is set.
 - **Guarantees.** An event arrives at least once and in no particular order. Subscribers should ignore duplicates by event id.
 - **Safety.** Subscribers can only be on hosts the platform operator allows. Their replies are blocked. Network rules keep anyone from skipping the front door (Kubernetes NetworkPolicies).
@@ -49,6 +49,7 @@ flowchart LR
   bi -- stored --> ch
   ch -- per Trigger, with retries --> filter
   filter --> sink[Subscriber endpoint]
+  filter -- with a transform --> tr["EventTransform<br/>per Subscription"] --> sink
   ch -. after the last retry .-> dls[Dead letter sink]
   sub -. watched by .-> ctrl
   ctrl -. Trigger .-> filter
@@ -64,8 +65,9 @@ Knative be reached only from the part before it (see
 | Keycloak adapter | Reads the login events stored by each org realm and turns them into `user.loggedin` events. Its Keycloak client only has `view-events` and `view-users` | us |
 | Ingress | Checks who is sending, then hands the event to the broker. Reachable through the platform's Gateway | us |
 | Subscription API | A kcp resource for platform admins in the eventing workspace: event types, optional orgs, target URL, retry settings | us |
-| Subscription controller | Checks the sink against the operator's allowlist, turns each Subscription into a Knative Trigger and reports status back | us |
+| Subscription controller | Checks the sink against the operator's allowlist and the transform's expression, turns each Subscription into a Knative Trigger, and a transform into an EventTransform, and reports status back | us |
 | Delivery | Fan-out, filtering by type, retries, dead letters | Knative Eventing, with NATS JetStream as the broker's channel |
+| Transform | Optional, per Subscription: reshapes each event with a JSONata expression before the sink, keeping its `id` (see [subscribing](subscribing.md#transform-events-experimental)) | Knative's EventTransform, one pod each |
 
 ## An event, step by step
 
@@ -184,7 +186,7 @@ The module does not change Platform Mesh components. It is installed through a `
 - an APIExport for the Subscription API, bound in its own workspace. An init container of the controller applies both with the provider kubeconfig. The controller watches Subscriptions with the same kubeconfig, which is admin in eventing's own workspace and nowhere else;
 - read access to the OpenFGA changelog and tuples;
 - a watch on `AccountInfo` in all workspaces through the `core.platform-mesh.io` export, for account paths: a provider connection like the one iam-service gets. Paths of deleted accounts stay in memory, so the last events about them still carry the path. A change of an account the adapter doesn't know waits up to a minute after the change for its `AccountInfo`; older changes of unknown accounts are of accounts deleted meanwhile and go out without a path. If a shard's `AccountInfo`s don't load within five minutes, the adapter stops waiting for them;
-- Knative Eventing and its NATS JetStream channel in the cluster, used by eventing only. Knative's broker ingress, the channel and the broker filter accept any event from inside the cluster, which is why our own ingress sits in front of them: NetworkPolicies let only our ingress reach the broker ingress, only the broker ingress reach the channel, and only the channel reach the broker filter. NATS has no auth, so a NetworkPolicy lets only the channel's controller and dispatcher connect to it. These parts are shared by every broker in the cluster. Our ingress runs in `platform-mesh-system`, which it shares with the platform, so any pod there with the ingress' labels can reach the broker ingress too;
+- Knative Eventing and its NATS JetStream channel in the cluster, used by eventing only. Knative's broker ingress, the channel and the broker filter accept any event from inside the cluster, which is why our own ingress sits in front of them: NetworkPolicies let only our ingress reach the broker ingress, only the broker ingress reach the channel, only the channel reach the broker filter, and only the broker filter reach transforms. NATS has no auth, so a NetworkPolicy lets only the channel's controller and dispatcher connect to it. These parts are shared by every broker in the cluster. Our ingress runs in `platform-mesh-system`, which it shares with the platform, so any pod there with the ingress' labels can reach the broker ingress too;
 - optionally, for logins and names, read access to Keycloak: a client in the `master` realm with `view-events` and `view-users` on the org realms, and the event store of those realms switched on for logins. Platform Mesh doesn't provide them, the operator sets them up (see the README); locally `hack/steps/45-keycloak-reader.sh` does it, see the known gaps;
 - an HTTPRoute on the platform's Gateway, so publishers outside the cluster can reach the ingress.
 
@@ -204,6 +206,8 @@ These are open work:
 
 - **Keycloak access is set up by hand.** Platform Mesh doesn't create the reader client or switch on the event store, so logins and names need both per org realm, and an org created later needs them too. Locally `hack/steps/45-keycloak-reader.sh` does it as the Keycloak admin for the org realms that exist at install time. It records what it changed in the ConfigMap `eventing-keycloak-reader-stopgap`, and `hack/uninstall.sh` reverts exactly that, deleting the reader client only if the step created it.
 - **Logins can be lost.** The event store keeps events for seven days (configurable at install). If the Keycloak adapter is down for longer, the logins in between are never published. Without Keycloak access, there are no login events and no names.
+
+- **Transforms run on Knative's EventTransform**, which is alpha. Each transform is its own pod without resource limits, and events over 100 kB are rejected. That is fine for platform admins; org and account Subscriptions need transforms evaluated in our own code, with limits, first.
 
 - A Subscription deleted while the JetStream channel's controller or dispatcher is down leaves its consumer behind in NATS. It holds no events, since the stream drops old events by age and size anyway; `nats consumer rm` removes it.
 - The allowlist checks the sink's URL. Knative follows redirects, and a 307 or 308 sends the event on to another host. That is no different from a sink that forwards events itself: the allowlist decides who gets events first-hand.

@@ -177,7 +177,9 @@ Moved here from milestone 4
    org can push other orgs' events out early. The ingress limits events per
    org and per provider; the limits are values of the chart.
 6. **NetworkPolicies.** Only Knative's broker filter, which calls Trigger
-   subscribers, reaches the guard; only the guard reaches sinks.
+   subscribers, reaches the guard; only the guard reaches sinks. A
+   Subscription's transform sits after the guard, so transform pods may reach
+   sinks too.
 7. **Allowlist with orgs.** An entry is either platform wide (only platform
    admin Subscriptions may use it) or for a list of orgs. The controller
    checks it when it creates the Trigger, the guard again before it sends.
@@ -191,7 +193,9 @@ Moved here from milestone 4
 
 1. **Org export.** A second APIExport, `orgs.eventing.platform-mesh.io`, with
    an `APIExportPolicy` that lets org and account workspaces bind it. Its
-   `Subscription` has no `filter.orgs`. Decision 3.
+   `Subscription` has no `filter.orgs`. Decision 3. It has no `transform`
+   either until transforms run in our own hop, for example the guard, with
+   limits: a Knative EventTransform is a pod without limits per Subscription.
 2. **Controller.** Reads the org and, in an account workspace, the account
    from the workspace's `AccountInfo`, never from the spec. Creates the Trigger
    filtered by type, by that org and, for accounts, by that account; the guard

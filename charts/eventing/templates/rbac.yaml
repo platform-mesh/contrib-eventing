@@ -1,5 +1,6 @@
 {{- $controller := include "eventing.name" (dict "ctx" . "component" "subscription-controller") }}
-# The controller manages the one Broker and a Trigger per Subscription.
+# The controller manages the one Broker, a Trigger per Subscription and an
+# EventTransform per Subscription with a transform.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -8,7 +9,7 @@ metadata:
     {{- include "eventing.labels" (dict "ctx" . "component" "subscription-controller") | nindent 4 }}
 rules:
   - apiGroups: [eventing.knative.dev]
-    resources: [brokers, triggers]
+    resources: [brokers, triggers, eventtransforms]
     verbs: [get, list, watch, create, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

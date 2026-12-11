@@ -70,3 +70,27 @@ spec:
     - from:
         - podSelector:
             matchLabels: {messaging.knative.dev/role: dispatcher}
+---
+# A transform delivers what it gets to its Subscription's sink. Only the broker
+# filter may reach it, so nobody else can send events to that sink this way.
+# Knative runs transforms next to the Broker, in this namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $prefix }}-transforms
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "eventing.labels" (dict "ctx" . "component" "subscription-controller") | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  podSelector:
+    matchLabels:
+      eventing.knative.dev/event-transform-jsonata: "true"
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ .Values.knative.namespace }}}
+          podSelector:
+            matchLabels: {eventing.knative.dev/brokerRole: filter}

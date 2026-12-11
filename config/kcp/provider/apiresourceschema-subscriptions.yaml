@@ -1,7 +1,7 @@
 apiVersion: apis.kcp.io/v1alpha1
 kind: APIResourceSchema
 metadata:
-  name: v261104-fed92be.subscriptions.eventing.platform-mesh.io
+  name: v261209-750ed78.subscriptions.eventing.platform-mesh.io
 spec:
   group: eventing.platform-mesh.io
   names:
@@ -108,6 +108,21 @@ spec:
                   type: string
               required:
               - uri
+              type: object
+            transform:
+              description: |-
+                Transform reshapes each matching event before it goes to the sink.
+                Experimental.
+              properties:
+                jsonata:
+                  description: |-
+                    JSONata gets the event as JSON: its attributes, extensions and data. It
+                    returns an object that is merged over the event; id and specversion stay.
+                  maxLength: 32768
+                  minLength: 1
+                  type: string
+              required:
+              - jsonata
               type: object
           required:
           - filter

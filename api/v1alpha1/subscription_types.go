@@ -11,9 +11,11 @@ import (
 
 // SubscriptionSpec says which events go where.
 type SubscriptionSpec struct {
-	Filter   Filter    `json:"filter"`
-	Sink     Sink      `json:"sink"`
-	Delivery *Delivery `json:"delivery,omitempty"`
+	Filter Filter `json:"filter"`
+	// +optional
+	Transform *Transform `json:"transform,omitempty"`
+	Sink      Sink       `json:"sink"`
+	Delivery  *Delivery  `json:"delivery,omitempty"`
 }
 
 // Filter selects events. An event matches if its type is one of Types and, if
@@ -23,6 +25,16 @@ type Filter struct {
 	Types []string `json:"types"`
 	// +optional
 	Orgs []string `json:"orgs,omitempty"`
+}
+
+// Transform reshapes each matching event before it goes to the sink.
+// Experimental.
+type Transform struct {
+	// JSONata gets the event as JSON: its attributes, extensions and data. It
+	// returns an object that is merged over the event; id and specversion stay.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=32768
+	JSONata string `json:"jsonata"`
 }
 
 // Sink is where matching events are sent, as CloudEvents over HTTP.

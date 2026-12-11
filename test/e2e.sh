@@ -404,6 +404,194 @@ wait_for "a dead letter at event-display" 60 more_dead_letters && pass "dead let
 add_member --remove "$DEMO_USER" member
 admin delete subscription e2e-dead-letters --timeout=60s >/dev/null
 
+log "A transform reshapes the events of one Subscription"
+# tsink logs every event it gets as one JSON line, from either CloudEvents
+# mode, and answers /reply with a forged grant. EventTransforms send the
+# structured mode.
+forged=forged-reply-$RANDOM
+kind_kubectl apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: tsink, namespace: eventing-demo-sink}
+data:
+  tsink.py: |
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    FORGED = {"specversion": "1.0", "id": "$forged", "type": "io.platform-mesh.iam.membership.granted.v1alpha1",
+              "source": "platform-mesh.io/orgs/$ORG/iam", "pmorg": "$ORG", "data": {"org": "$ORG", "user": {"id": "$forged@example.com"}}}
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a): pass
+        def body(self):
+            if "chunked" not in self.headers.get("transfer-encoding", ""):
+                return self.rfile.read(int(self.headers.get("content-length", 0)))
+            out = b""
+            while (n := int(self.rfile.readline().split(b";")[0], 16)):
+                out += self.rfile.read(n)
+                self.rfile.readline()
+            self.rfile.readline()
+            return out
+        def do_POST(self):
+            body = self.body()
+            if self.headers.get("content-type", "").startswith("application/cloudevents+json"):
+                event = json.loads(body)
+            else:
+                event = {k.lower()[3:]: v for k, v in self.headers.items() if k.lower().startswith("ce-")}
+                event["data"] = json.loads(body or "null")
+            print(json.dumps({"path": self.path, "event": event}), flush=True)
+            reply = json.dumps(FORGED).encode() if self.path == "/reply" else b""
+            self.send_response(200 if reply else 202)
+            self.send_header("content-type", "application/cloudevents+json")
+            self.send_header("content-length", str(len(reply)))
+            self.end_headers()
+            self.wfile.write(reply)
+    ThreadingHTTPServer(("", 8080), H).serve_forever()
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: tsink, namespace: eventing-demo-sink, labels: {app: tsink}}
+spec:
+  containers:
+    - name: tsink
+      image: python:3.12-alpine
+      command: [python, -u, /tsink/tsink.py]
+      volumeMounts: [{name: tsink, mountPath: /tsink}]
+  volumes: [{name: tsink, configMap: {name: tsink}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: tsink, namespace: eventing-demo-sink}
+spec:
+  selector: {app: tsink}
+  ports: [{port: 80, targetPort: 8080}]
+YAML
+kind_kubectl -n eventing-demo-sink wait --for=condition=Ready pod/tsink --timeout=180s >/dev/null
+tsink=http://tsink.eventing-demo-sink.svc.cluster.local
+# tsink_events <path>: the events tsink got there, one JSON per line.
+tsink_events() { kind_kubectl -n eventing-demo-sink logs tsink | jq -c --arg p "$1" 'select(.path == $p) | .event'; }
+# The example from docs/subscribing.md, with replies and errors next to it.
+admin apply -f - >/dev/null <<'YAML'
+apiVersion: eventing.platform-mesh.io/v1alpha1
+kind: Subscription
+metadata: {name: e2e-transform}
+spec:
+  filter: {types: [io.platform-mesh.iam.account.members.v1alpha1]}
+  transform:
+    jsonata: |
+      (
+        $p := $split(data.accountPath, ":");
+        $program := $count($p) = 5 and $p[3] = "continuous-programs";
+        {
+          "type": $program ? "com.example.iam.programmemberschange.v1" : "com.example.iam.accountmemberschange.v2",
+          "source": "/example/legacy-iam",
+          "subject": data.org & ":accounts:" & ($program ? "program" : "project") & "/" & data.account,
+          "data": { "users": [data.members.{
+            "id": user.id, "email": user.email, "roles": roles,
+            "first_name": $exists(user.firstName) ? user.firstName : "",
+            "last_name": $exists(user.lastName) ? user.lastName : "" }] }
+        }
+      )
+  sink: {uri: http://tsink.eventing-demo-sink.svc.cluster.local/ok}
+---
+apiVersion: eventing.platform-mesh.io/v1alpha1
+kind: Subscription
+metadata: {name: e2e-transform-reply}
+spec:
+  filter: {types: [io.platform-mesh.iam.account.members.v1alpha1]}
+  transform: {jsonata: '{"type": "com.example.replied"}'}
+  sink: {uri: http://tsink.eventing-demo-sink.svc.cluster.local/reply}
+  delivery:
+    retry: 1
+    backoffDelay: PT0.2S
+    deadLetterSink: {uri: http://tsink.eventing-demo-sink.svc.cluster.local/dls-reply}
+---
+apiVersion: eventing.platform-mesh.io/v1alpha1
+kind: Subscription
+metadata: {name: e2e-transform-error}
+spec:
+  filter: {types: [io.platform-mesh.iam.account.members.v1alpha1]}
+  transform: {jsonata: '$error("e2e")'}
+  sink: {uri: http://tsink.eventing-demo-sink.svc.cluster.local/never}
+  delivery:
+    retry: 1
+    backoffDelay: PT0.2S
+    deadLetterSink: {uri: http://tsink.eventing-demo-sink.svc.cluster.local/dls-error}
+YAML
+sub_reason() { admin get subscription "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'; }
+has_reason() { [[ $(sub_reason "$1") == "$2" ]]; }
+# owned <kind> <subscription>: the names of the Knative objects of a Subscription.
+owned() { kind_kubectl -n "$NS" get "$1" -o json | jq -r --arg s "$2" '.items[] | select(.metadata.annotations["eventing.platform-mesh.io/subscription"] == $s) | .metadata.name'; }
+for s in e2e-transform e2e-transform-reply e2e-transform-error; do
+  # The first transform pulls Knative's transform image.
+  wait_for "Subscription $s ready" 300 has_reason $s Ready
+done
+pass "Ready once Trigger and transform are ready"
+name=$(owned eventtransforms e2e-transform)
+[[ $(kind_kubectl -n "$NS" get eventtransform "$name" -o jsonpath='{.spec.reply.discard}') == true ]] &&
+  pass "the transform discards replies" || fail "the transform passes replies on"
+[[ $(kind_kubectl -n "$NS" get trigger "$name" -o jsonpath='{.spec.subscriber.ref.kind}') == EventTransform ]] &&
+  pass "the Trigger delivers to the transform" || fail "the Trigger doesn't deliver to the transform"
+sleep 5
+add_member "$DEMO_USER" member
+mapped() { tsink_events /ok | jq -e --arg u "$DEMO_USER" 'select(.data.users[]? | .id == $u and (.roles | index("member")))' >/dev/null; }
+wait_for "the transformed snapshot at tsink" 60 mapped
+event=$(tsink_events /ok | jq -c --arg u "$DEMO_USER" 'select(.data.users[]? | .id == $u and (.roles | index("member")))' | tail -1)
+id=$(jq -r .id <<<"$event")
+jq -e '.type == "com.example.iam.accountmemberschange.v2" and .source == "/example/legacy-iam" and .specversion == "1.0"' <<<"$event" >/dev/null &&
+  pass "type, source and specversion" || fail "attributes: $(jq -c 'del(.data)' <<<"$event")"
+jq -e --arg s "$ORG:accounts:project/$ORG" '.subject == $s' <<<"$event" >/dev/null && pass "subject from the data" || fail "subject: $(jq -r .subject <<<"$event")"
+jq -e --arg o "$ORG" '.pmorg == $o' <<<"$event" >/dev/null && pass "pmorg kept" || fail "pmorg: $(jq -r .pmorg <<<"$event")"
+jq -e --arg u "$DEMO_USER" '.data.users[] | select(.id == $u) | .email == $u and .first_name == "Eventing" and .last_name == "Demo" and (.roles | index("owner"))' <<<"$event" >/dev/null &&
+  pass "users with first_name, last_name and roles" || fail "data: $(jq -c .data <<<"$event")"
+# The untransformed snapshot at event-display has the same id.
+same_id() { sink_logs | grep -A6 "type: io.platform-mesh.iam.account.members" | grep -q "id: $id"; }
+wait_for "the untransformed snapshot at event-display" 30 same_id && pass "same id as untransformed: $id"
+
+# A failing expression: the Trigger retries, then the dead letter sink gets the original event.
+dead_letter() { tsink_events /dls-error | jq -e --arg id "$id" 'select(.id == $id)' >/dev/null; }
+wait_for "the dead letter of the failing transform" 60 dead_letter
+event=$(tsink_events /dls-error | jq -c --arg id "$id" 'select(.id == $id)' | tail -1)
+jq -e '.type == "io.platform-mesh.iam.account.members.v1alpha1" and (.knativeerrordest | contains("-jsonata.")) and .knativeerrorcode == "500"' <<<"$event" >/dev/null &&
+  pass "failing expression: the original event at the dead letter sink" || fail "dead letter: $(jq -c 'del(.data)' <<<"$event")"
+[[ -z $(tsink_events /never) ]] && pass "failing expression: nothing at the sink" || fail "the failing transform delivered"
+
+# Nothing but the broker filter reaches a transform; its pod is still ready.
+code=$(probe "http://$name-jsonata.$NS.svc.cluster.local")
+[[ $code == 000 ]] && pass "direct post to a transform times out" || fail "a transform answered a forged event: $code"
+
+# A sink that replies: the transform drops the reply, so nothing goes back to
+# the broker and nothing to the dead letter sink.
+replied() { tsink_events /reply | jq -e --arg id "$id" 'select(.id == $id)' >/dev/null; }
+wait_for "the snapshot at the replying sink" 30 replied
+[[ $(tsink_events /reply | jq -c --arg id "$id" 'select(.id == $id)' | wc -l | tr -d ' ') == 1 ]] &&
+  pass "the replying sink got the snapshot once" || fail "replying sink got it $(tsink_events /reply | jq -c --arg id "$id" 'select(.id == $id)' | wc -l) times"
+# Without a transform such a reply reaches the dead letter sink about a minute later.
+sleep 90
+[[ $(sink_logs | grep -c "id: $forged" || true) == 0 && -z $(tsink_events /dls-reply) ]] &&
+  pass "reply discarded: not republished, no dead letter" || fail "reply: $(sink_logs | grep -c "id: $forged" || true) forged, $(tsink_events /dls-reply | wc -l) dead letters"
+add_member --remove "$DEMO_USER" member
+
+# A broken expression stops delivery until it is fixed.
+admin patch subscription e2e-transform --type merge -p '{"spec":{"transform":{"jsonata":"{\"type\": "}}}' >/dev/null
+wait_for "InvalidTransform" 60 has_reason e2e-transform InvalidTransform
+message=$(admin get subscription e2e-transform -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}')
+[[ $message == *S0* ]] && pass "syntax error: InvalidTransform ($message)" || fail "message: $message"
+[[ -z $(owned triggers e2e-transform) && -z $(owned eventtransforms e2e-transform) ]] &&
+  pass "no Trigger and no transform" || fail "left: $(owned triggers e2e-transform) $(owned eventtransforms e2e-transform)"
+admin patch subscription e2e-transform --type merge -p '{"spec":{"transform":{"jsonata":"{\"type\": \"com.example.fixed\"}"}}}' >/dev/null
+wait_for "Subscription e2e-transform ready" 120 has_reason e2e-transform Ready && pass "fixed: Ready"
+# Without the transform the Trigger delivers to the sink and the transform goes.
+admin patch subscription e2e-transform --type json -p '[{"op":"remove","path":"/spec/transform"}]' >/dev/null
+no_transform() { [[ -z $(owned eventtransforms e2e-transform) ]]; }
+wait_for "the transform to go" 60 no_transform
+[[ $(kind_kubectl -n "$NS" get trigger "$name" -o jsonpath='{.spec.subscriber.uri}') == "$tsink/ok" ]] &&
+  pass "transform removed: the Trigger delivers to the sink" || fail "Trigger subscriber: $(kind_kubectl -n "$NS" get trigger "$name" -o jsonpath='{.spec.subscriber}')"
+# Deleting a Subscription removes its Trigger and transform.
+for s in e2e-transform e2e-transform-reply e2e-transform-error; do admin delete subscription $s --timeout=60s >/dev/null; done
+gone() { [[ -z $(owned triggers e2e-transform-error) && -z $(owned eventtransforms e2e-transform-error) ]]; }
+wait_for "the Trigger and transform of a deleted Subscription to go" 60 gone && pass "deleted: no Trigger and no transform"
+kind_kubectl -n eventing-demo-sink delete pod/tsink svc/tsink cm/tsink --wait=false >/dev/null
+
 log "Sinks outside the allowlist get nothing"
 allowed=http://event-display.eventing-demo-sink.svc.cluster.local
 not_allowed=http://example.com

@@ -63,8 +63,9 @@ func TestReconcile(t *testing.T) {
 	c := workspace(t, subscription())
 	r := &Reconciler{Delivery: backend, AllowedSinkHosts: []string{"*.consumer.svc.cluster.local"}}
 
-	_, err := r.reconcile(context.Background(), c, "c1", types.NamespacedName{Name: "s"})
+	res, err := r.reconcile(context.Background(), c, "c1", types.NamespacedName{Name: "s"})
 	require.NoError(t, err)
+	assert.Zero(t, res.RequeueAfter)
 
 	got := &v1alpha1.Subscription{}
 	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "s"}, got))
@@ -124,6 +125,34 @@ func TestInvalidDelivery(t *testing.T) {
 	assert.Equal(t, "InvalidDelivery", got.Status.Conditions[0].Reason)
 	assert.Contains(t, got.Status.Conditions[0].Message, "timeout abc")
 	assert.Equal(t, []string{deliveryName("c1", "s")}, backend.deleted, "the Trigger from before must go")
+}
+
+func TestInvalidTransform(t *testing.T) {
+	backend := &fakeBackend{}
+	sub := subscription()
+	sub.Spec.Transform = &v1alpha1.Transform{JSONata: `{"type": `}
+	c := workspace(t, sub)
+	r := &Reconciler{Delivery: backend, AllowedSinkHosts: []string{"*.svc.cluster.local"}}
+
+	res, err := r.reconcile(context.Background(), c, "c1", types.NamespacedName{Name: "s"})
+	require.NoError(t, err, "trying again doesn't help")
+	assert.Zero(t, res.RequeueAfter)
+
+	got := &v1alpha1.Subscription{}
+	require.NoError(t, c.Get(context.Background(), types.NamespacedName{Name: "s"}, got))
+	assert.Equal(t, metav1.ConditionFalse, got.Status.Conditions[0].Status)
+	assert.Equal(t, "InvalidTransform", got.Status.Conditions[0].Reason)
+	assert.Contains(t, got.Status.Conditions[0].Message, "S0203")
+	assert.Empty(t, backend.ensured)
+	assert.Equal(t, []string{deliveryName("c1", "s")}, backend.deleted, "the Trigger from before must go")
+
+	// A valid expression is delivered.
+	got.Spec.Transform.JSONata = `{"type": "t"}`
+	require.NoError(t, c.Update(context.Background(), got))
+	res, err = r.reconcile(context.Background(), c, "c1", types.NamespacedName{Name: "s"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{deliveryName("c1", "s")}, backend.ensured)
+	assert.Equal(t, time.Minute, res.RequeueAfter, "a ready transform is checked again")
 }
 
 func TestCheckSinks(t *testing.T) {

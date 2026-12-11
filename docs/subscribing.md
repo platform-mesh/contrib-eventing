@@ -143,6 +143,85 @@ Invited users are in the list from the invite on, with their email as id and no
 names until they log in. Owners of the parent account own the program too, but
 the list only has roles given on the program itself.
 
+## Transform events (experimental)
+
+A subscriber that expects events in its own, older format can get them that
+way: `transform.jsonata` holds a [JSONata](https://jsonata.org) expression
+that reshapes every event of the Subscription before it goes to the sink. For
+example, for a subscriber that reads its member lists as `users` with
+`first_name` and `last_name`, and tells programs apart by type:
+
+```yaml
+apiVersion: eventing.platform-mesh.io/v1alpha1
+kind: Subscription
+metadata:
+  name: legacy-members
+spec:
+  filter:
+    types: [io.platform-mesh.iam.account.members.v1alpha1]
+  transform:
+    jsonata: |
+      (
+        $p := $split(data.accountPath, ":");
+        $program := $count($p) = 5 and $p[3] = "continuous-programs";
+        {
+          "type": $program ? "com.example.iam.programmemberschange.v1" : "com.example.iam.accountmemberschange.v2",
+          "source": "/example/legacy-iam",
+          "subject": data.org & ":accounts:" & ($program ? "program" : "project") & "/" & data.account,
+          "data": { "users": [data.members.{
+            "id": user.id, "email": user.email, "roles": roles,
+            "first_name": $exists(user.firstName) ? user.firstName : "",
+            "last_name": $exists(user.lastName) ? user.lastName : "" }] }
+        }
+      )
+  sink:
+    uri: http://legacy-iam.my-namespace.svc.cluster.local
+```
+
+The expression gets the whole event as JSON: the attributes, extensions like
+`pmorg`, and `data`. It returns only what changes. Eventing merges that over
+the event, one level deep, so a returned `data` replaces all of `data`. `id`
+and `specversion` always stay as they were, so duplicates can still be dropped
+by `id`. An attribute can be overwritten but not removed. An event without
+`accountPath` (see above) becomes a project in this example.
+
+What the sink gets:
+
+- The event in CloudEvents structured mode: `Content-Type:
+  application/cloudevents+json` and the whole event as the body, not `ce-*`
+  headers. `time` may come with milliseconds (`.000Z`).
+- A transformed event is in the subscriber's format, not in our
+  [contract](contract.md).
+- The expression can't drop events; use the filter for that. A result that
+  isn't an object fails the event.
+
+The sink rules above still apply, and the allowlist checks `sink.uri` as
+before. A reply from the sink is thrown away, so it also doesn't send the
+event to the dead letter sink.
+
+When something goes wrong:
+
+- An expression that doesn't parse: `Ready=False` with reason
+  `InvalidTransform` and the parser's message. Delivery stops until it is
+  fixed, so events in between are missed.
+- The transform doesn't run: `TransformNotReady`, while it is set up and
+  within about a minute when it stops later. Until a new transform is up, the
+  sink gets the events as before: untransformed when you add one, with the old
+  expression when you change it.
+- An event the expression fails on, an event over 100 kB, or a sink that
+  fails: retries as usual, then the dead letter sink gets the original,
+  untransformed event with the `knativeerror*` attributes. These are not shown
+  on the Subscription. The transform logs the expression's errors, which can
+  contain values of the event, emails and names included.
+
+It is experimental, because it runs on Knative's EventTransform, which is
+still alpha. Each Subscription with a transform gets its own pod in eventing's
+namespace, without resource limits, and a heavy expression slows down only
+that Subscription but uses the cluster's memory. Events over 100 kB, about 700
+members with names in a snapshot, are rejected. Only platform admins can set
+transforms; Subscriptions of orgs and accounts won't get them until they run
+inside eventing with limits.
+
 ## Limits
 
 - Events are kept for a day at most. A sink that is down longer misses them.

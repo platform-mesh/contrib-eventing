@@ -35,7 +35,7 @@ state() {
     kind_kubectl -n "$ns" get pods -o json |
       jq -c --arg ns "$ns" '.items[] | {ns: $ns, pod: .metadata.name, restarts: [.status.containerStatuses[]?.restartCount]}'
   done
-  kind_kubectl -n "$NS" get deploy,configmap,secret,service,serviceaccount,role,rolebinding,httproute -l app.kubernetes.io/name=eventing -o json | objects "$NS"
+  kind_kubectl -n "$NS" get deploy,configmap,secret,service,serviceaccount,role,rolebinding,httproute,networkpolicy -l app.kubernetes.io/name=eventing -o json | objects "$NS"
   kind_kubectl -n "$NS" get configmap "${own_configmaps[@]}" --ignore-not-found -o json | objects "$NS"
   kind_kubectl -n "$NS" get secret "${own_secrets[@]}" contrib-eventing-keycloak-reader --ignore-not-found -o json | objects "$NS"
   kind_kubectl -n "$NS" get pods -l app.kubernetes.io/name=eventing -o json |
@@ -100,7 +100,7 @@ if $uninstall; then
   for ns in "${namespaces[@]}"; do
     kind_kubectl get ns "$ns" >/dev/null 2>&1 && fail "namespace $ns still there" || pass "namespace $ns gone"
   done
-  left=$(kind_kubectl -n "$NS" get deploy,replicaset,pod,service,configmap,secret,serviceaccount,role,rolebinding,httproute -l app.kubernetes.io/name=eventing -o name)
+  left=$(kind_kubectl -n "$NS" get deploy,replicaset,pod,service,configmap,secret,serviceaccount,role,rolebinding,httproute,networkpolicy -l app.kubernetes.io/name=eventing -o name)
   [[ -z $left ]] && pass "no chart objects in $NS" || fail "left in $NS: ${left//$'\n'/ }"
   left=$(kind_kubectl -n "$NS" get managedprovider,helmrelease,ocirepository,repositories.delivery.ocm.software,components.delivery.ocm.software,resources.delivery.ocm.software \
     "$PROVIDER" sample-provider -o name --ignore-not-found 2>/dev/null)

@@ -16,6 +16,7 @@ import (
 
 	"github.com/platform-mesh/contrib-eventing/api/v1alpha1"
 	"github.com/platform-mesh/contrib-eventing/internal/delivery"
+	"github.com/platform-mesh/contrib-eventing/internal/transform"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -82,6 +83,15 @@ func (r *Reconciler) reconcile(ctx context.Context, c ctrlruntimeclient.Client, 
 		}
 		return setStatus(ctx, c, sub, delivery.Status{Reason: "SinkNotAllowed", Message: err.Error()}, 0)
 	}
+	if t := sub.Spec.Transform; t != nil {
+		if err := transform.Check(t.JSONata); err != nil {
+			// Don't keep delivering with the expression from before.
+			if err := r.Delivery.Delete(ctx, name); err != nil {
+				return ctrl.Result{}, err
+			}
+			return setStatus(ctx, c, sub, delivery.Status{Reason: "InvalidTransform", Message: err.Error()}, 0)
+		}
+	}
 
 	status, err := r.Delivery.Ensure(ctx, name, sub)
 	if errors.Is(err, delivery.ErrInvalid) {
@@ -94,10 +104,13 @@ func (r *Reconciler) reconcile(ctx context.Context, c ctrlruntimeclient.Client, 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	// We don't watch the backend, so check again until delivery is ready.
+	// We don't watch the backend, so check again until delivery is ready, and
+	// keep checking a transform: its pod can fail later.
 	requeue := time.Duration(0)
 	if !status.Ready {
 		requeue = 5 * time.Second
+	} else if sub.Spec.Transform != nil {
+		requeue = time.Minute
 	}
 	return setStatus(ctx, c, sub, status, requeue)
 }
