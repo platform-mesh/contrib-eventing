@@ -7,6 +7,7 @@ package declarations
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 
@@ -46,7 +47,7 @@ func TestStore(t *testing.T) {
 	s.set(publisher(1, 1, metav1.ConditionTrue))
 	d, ok := s.Get("prov1", "pub")
 	assert.True(t, ok)
-	assert.Equal(t, Declaration{Ready: true, ServiceAccounts: []string{"ns/sa"}, APIExport: "export", Types: []string{"io.example.a"}}, d)
+	assert.Equal(t, Declaration{Ready: true, ServiceAccounts: []string{"ns/sa"}, APIExport: "export", Types: []string{"io.example.a"}, Created: d.Created}, d)
 	_, ok = s.Get("prov2", "pub")
 	assert.False(t, ok, "the name is only unique in its workspace")
 
@@ -102,4 +103,38 @@ func TestStoreIgnoresObjectsWithoutCluster(t *testing.T) {
 	s.set(ep)
 	_, ok := s.Get("", "pub")
 	assert.False(t, ok)
+}
+
+func TestStoreDeclarers(t *testing.T) {
+	s := New()
+	at := func(cluster, name string, created int64, types ...string) *providersv1alpha1.EventPublisher {
+		ep := publisher(1, 1, metav1.ConditionTrue)
+		ep.Name = name
+		ep.Spec.Types = types
+		ep.CreationTimestamp = metav1.Unix(created, 0)
+		ep.SetAnnotations(map[string]string{clusterAnnotation: cluster})
+		return ep
+	}
+	assert.Empty(t, s.Declarers("io.example.a"))
+
+	s.set(at("late", "pub", 200, "io.example.a"))
+	s.set(at("early", "pub", 100, "io.example.a", "io.example.b"))
+	s.set(at("early", "second", 300, "io.example.c"))
+	s.set(at("tie-b", "pub", 50, "io.example.d"))
+	s.set(at("tie-a", "pub", 50, "io.example.d"))
+
+	names := func(typ string) []string {
+		out := make([]string, 0, len(s.Declarers(typ)))
+		for _, d := range s.Declarers(typ) {
+			out = append(out, d.Cluster+"/"+d.Name)
+		}
+		return out
+	}
+	assert.Equal(t, []string{"early/pub", "late/pub"}, names("io.example.a"), "oldest first")
+	assert.Equal(t, []string{"early/second"}, names("io.example.c"))
+	assert.Equal(t, []string{"tie-a/pub", "tie-b/pub"}, names("io.example.d"), "ties by cluster/name")
+	assert.Equal(t, time.Unix(100, 0), s.Declarers("io.example.b")[0].Created)
+
+	s.delete(at("early", "pub", 100))
+	assert.Equal(t, []string{"late/pub"}, names("io.example.a"))
 }

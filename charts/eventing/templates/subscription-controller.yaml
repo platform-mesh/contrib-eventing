@@ -41,10 +41,16 @@ spec:
             - --kcp-kubeconfig=/kcp/{{ .Values.kcp.kubeconfigKey }}
             - --apiexport-endpointslice={{ .Values.kcp.apiExportEndpointSlice }}
             - --allowed-sink-hosts={{ join "," .Values.allowedSinkHosts }}
+            - --allow-plain-http-sinks={{ .Values.allowPlainHTTPSinks }}
             - --ingress-url={{ include "eventing.ingressURL" . }}
+            {{- with .Values.providers.deniedNamespaces }}
+            - --provider-denied-namespaces={{ join "," . }}
+            {{- end }}
             {{- if .Values.core.kubeconfigSecret }}
             # Tells provider workspaces from the others, for EventPublishers.
             - --core-kubeconfig=/core/kubeconfig
+            # The ingress' own kcp identity, read-only for the providers export.
+            - --ingress-kcp-secret={{ include "eventing.ingressKCPSecret" . }}
             {{- else }}
             - --core-kubeconfig=
             {{- end }}

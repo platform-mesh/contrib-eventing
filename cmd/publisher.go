@@ -10,9 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/platform-mesh/contrib-eventing/internal/claims"
 	"github.com/platform-mesh/contrib-eventing/internal/config"
 	"github.com/platform-mesh/contrib-eventing/internal/controller/publisher"
 	"github.com/platform-mesh/contrib-eventing/internal/coreindex"
+	"github.com/platform-mesh/contrib-eventing/internal/declarations"
 	"github.com/platform-mesh/contrib-eventing/internal/kcpsetup"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -49,6 +51,20 @@ func startPublisher(ctx context.Context, cfg config.SubscriptionControllerConfig
 		log.Fatal().Err(err).Msg("unable to watch the core export")
 	}
 
+	// All declarations, to decide who gets a type nobody has claimed, and to
+	// show the conflicts in the claims.
+	decls := &declarations.Store{Config: kcpCfg, EndpointSlice: cfg.ProvidersEndpointSlice, Log: log}
+	if err := decls.Start(ctx); err != nil {
+		log.Fatal().Err(err).Msg("unable to watch EventPublishers")
+	}
+	// The grants and the claims are in eventing's own workspace, which the
+	// kubeconfig points at.
+	kcpClient, err := ctrlruntimeclient.New(kcpCfg, ctrlruntimeclient.Options{Scheme: scheme})
+	if err != nil {
+		log.Fatal().Err(err).Msg("unable to create kcp client")
+	}
+	keeper := &claims.Keeper{Client: kcpClient, Declarations: decls, Providers: index, Resync: 30 * time.Second, Log: log}
+
 	provider, err := apiexport.New(kcpCfg, cfg.ProvidersEndpointSlice, apiexport.Options{Scheme: scheme})
 	if err != nil {
 		log.Fatal().Err(err).Msg("unable to create apiexport provider for EventPublishers")
@@ -64,15 +80,16 @@ func startPublisher(ctx context.Context, cfg config.SubscriptionControllerConfig
 	if err != nil {
 		log.Fatal().Err(err).Msg("unable to create manager for EventPublishers")
 	}
-	r := &publisher.Reconciler{Manager: mgr, Index: index, IngressURL: cfg.IngressURL}
+	r := &publisher.Reconciler{
+		Manager: mgr, Index: index, Claims: keeper, IngressURL: cfg.IngressURL,
+		DeniedNamespaces: config.DeniedNamespaces(cfg.ProviderDeniedNamespaces),
+	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		log.Fatal().Err(err).Msg("unable to create publisher controller")
 	}
 
-	// The grants are in eventing's own workspace, which the kubeconfig points at.
-	kcpClient, err := ctrlruntimeclient.New(kcpCfg, ctrlruntimeclient.Options{Scheme: scheme})
-	if err != nil {
-		log.Fatal().Err(err).Msg("unable to create kcp client")
+	if err := mgr.GetLocalManager().Add(keeper); err != nil {
+		log.Fatal().Err(err).Msg("unable to add the claims")
 	}
 	grants := &publisher.Grants{Client: kcpClient, Export: kcpsetup.ProvidersExportName, Index: index, Resync: time.Minute, Log: log}
 	if err := mgr.GetLocalManager().Add(grants); err != nil {

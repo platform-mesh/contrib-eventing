@@ -14,6 +14,11 @@ const (
 	ReasonAccepted     = "Accepted"
 	ReasonReservedType = "ReservedType"
 	ReasonNotAProvider = "NotAProvider"
+	// ReasonTypeConflict: another provider declared one of the types first.
+	ReasonTypeConflict = "TypeConflict"
+	// ReasonServiceAccountNotAllowed: a ServiceAccount is in a namespace that
+	// the platform or other providers share.
+	ReasonServiceAccountNotAllowed = "ServiceAccountNotAllowed"
 )
 
 // EventPublisherSpec says who publishes which events for the provider.
@@ -30,8 +35,16 @@ type EventPublisherSpec struct {
 	// Types are the event types the provider sends. They must not start with
 	// io.platform-mesh., which is reserved for the platform. Use names under
 	// the provider's own domain.
+	//
+	// A type belongs to the provider workspace that declared it first. The
+	// platform records that in an EventTypeClaim named after the type, so
+	// types are lowercase names of dot-separated parts, like
+	// io.example.thing.created.v1. Types can't be changed: to send new types,
+	// create another EventPublisher.
 	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:items:MinLength=1
+	// +kubebuilder:validation:items:MaxLength=253
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="types can't be changed; create another EventPublisher for new types"
 	Types []string `json:"types"`
 }
 

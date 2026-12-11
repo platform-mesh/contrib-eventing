@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
 	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/spf13/cobra"
 
+	"github.com/platform-mesh/contrib-eventing/internal/claims"
 	"github.com/platform-mesh/contrib-eventing/internal/config"
 	"github.com/platform-mesh/contrib-eventing/internal/coreindex"
 	"github.com/platform-mesh/contrib-eventing/internal/declarations"
@@ -59,11 +61,20 @@ func runIngress(_ *cobra.Command, _ []string) { // coverage-ignore
 		log.Fatal().Err(err).Msg("unable to create client")
 	}
 
+	jwksClient, err := rest.HTTPClientFor(restCfg)
+	if err != nil {
+		log.Fatal().Err(err).Msg("unable to create client for the API server's keys")
+	}
+
 	pub := &publish.Publisher{Client: &http.Client{Timeout: 10 * time.Second}}
 	broker := fmt.Sprintf("%s/%s/%s", cfg.BrokerIngress, cfg.BrokerNamespace, knative.BrokerName)
 	h := &ingress.Handler{
 		// Publishers reuse their tokens, so most events skip the TokenReview.
-		Auth:       ingress.NewCachingAuthenticator(&ingress.TokenReviewer{Kube: kube, Audience: cfg.Audience}, time.Minute, 1000),
+		// Tokens that can't be valid are turned away before one, so made-up
+		// tokens can't queue up reviews and slow down everyone else.
+		Auth: ingress.NewCachingAuthenticator(
+			ingress.NewJWTPrecheck(&ingress.TokenReviewer{Kube: kube, Audience: cfg.Audience}, cfg.Audience, ingress.FetchJWKS(jwksClient, restCfg.Host), log),
+			time.Minute, 1000),
 		Publishers: cfg.Publishers,
 		Log:        log,
 		Forward: func(ctx context.Context, e cloudevents.Event) error {
@@ -86,30 +97,62 @@ func runIngress(_ *cobra.Command, _ []string) { // coverage-ignore
 	}
 }
 
+// waitForFile waits until path exists, and reports false if ctx ended first.
+func waitForFile(ctx context.Context, path string) bool { // coverage-ignore
+	for logged := false; ; logged = true {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+		if !logged {
+			log.Info().Str("file", path).Msg("waiting for the kcp kubeconfig; providers get 503 until it is there")
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
 // startProviders starts the watches that tell the ingress which providers
 // declared what and which orgs bound them. Until both have synced the ingress
 // answers providers with 503.
 func startProviders(ctx context.Context, cfg config.IngressConfig) *ingress.Providers { // coverage-ignore
-	kcpCfg, err := clientcmd.BuildConfigFromFlags("", cfg.KCPKubeconfig)
-	if err != nil {
-		log.Fatal().Err(err).Msg("unable to load kcp kubeconfig")
-	}
-	// The kubeconfig points at the provider workspace; the host must have no
-	// trailing slash.
-	kcpCfg.Host = strings.TrimSuffix(kcpCfg.Host, "/")
 	coreCfg, err := clientcmd.BuildConfigFromFlags("", cfg.CoreKubeconfig)
 	if err != nil {
 		log.Fatal().Err(err).Msg("unable to load core kubeconfig")
 	}
 	coreCfg.Host = strings.TrimSuffix(coreCfg.Host, "/")
 
-	decls := &declarations.Store{Config: kcpCfg, EndpointSlice: cfg.ProvidersEndpointSlice, Log: log}
-	if err := decls.Start(ctx); err != nil {
-		log.Fatal().Err(err).Msg("unable to watch EventPublishers")
-	}
+	// The kcp kubeconfig is the ingress' own, read-only for the providers
+	// export, which the subscription controller writes. On a new install it
+	// may come after the ingress starts; until then providers get 503 and the
+	// adapters publish as usual.
+	decls := declarations.New()
+	decls.EndpointSlice, decls.Log = cfg.ProvidersEndpointSlice, log
+	owners := &claims.Index{}
+	go func() {
+		if !waitForFile(ctx, cfg.KCPKubeconfig) {
+			return
+		}
+		kcpCfg, err := clientcmd.BuildConfigFromFlags("", cfg.KCPKubeconfig)
+		if err != nil {
+			log.Fatal().Err(err).Msg("unable to load kcp kubeconfig")
+		}
+		// The kubeconfig points at the provider workspace; the host must have
+		// no trailing slash.
+		kcpCfg.Host = strings.TrimSuffix(kcpCfg.Host, "/")
+		decls.Config = kcpCfg
+		if err := decls.Start(ctx); err != nil {
+			log.Fatal().Err(err).Msg("unable to watch EventPublishers")
+		}
+		if err := owners.Start(ctx, kcpCfg); err != nil {
+			log.Fatal().Err(err).Msg("unable to watch EventTypeClaims")
+		}
+	}()
 	index := &coreindex.Index{Config: coreCfg, EndpointSlice: cfg.CoreEndpointSlice, Log: log}
 	if err := index.Start(ctx); err != nil {
 		log.Fatal().Err(err).Msg("unable to watch the core export")
 	}
-	return &ingress.Providers{Declarations: decls, Bindings: index}
+	return &ingress.Providers{Declarations: decls, Claims: owners, Bindings: index, DeniedNamespaces: config.DeniedNamespaces(cfg.ProviderDeniedNamespaces)}
 }

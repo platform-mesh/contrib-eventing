@@ -10,6 +10,7 @@ package publisher
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,9 +41,26 @@ type Providers interface {
 	HasSynced() bool
 }
 
+// Claims hands out event types and tells which workspace owns one.
+type Claims interface {
+	// Claim returns the first of types cluster may not have, and its owner,
+	// empty for none; or an empty type if cluster may have them all, and then
+	// it has claimed them.
+	Claim(ctx context.Context, cluster string, types []string) (typ, owner string, err error)
+	HasSynced() bool
+}
+
 type Reconciler struct {
 	Manager mcmanager.Manager
 	Index   Providers
+	// Claims finds types that another provider owns, and claims the others.
+	// Nil turns the check off.
+	Claims Claims
+	// DeniedNamespaces are runtime namespaces whose ServiceAccounts can't
+	// publish for providers: namespaces shared with the platform or with other
+	// providers, where anyone could create a ServiceAccount of the declared
+	// name.
+	DeniedNamespaces []string
 	// IngressURL is where providers post, without a trailing slash. A
 	// declaration's status.url is IngressURL/providers/<cluster>/<name>.
 	IngressURL string
@@ -69,12 +87,31 @@ func (r *Reconciler) reconcile(ctx context.Context, c ctrlruntimeclient.Client, 
 	if err := c.Get(ctx, key, ep); err != nil {
 		return ctrl.Result{}, ctrlruntimeclient.IgnoreNotFound(err)
 	}
-	if !r.Index.HasSynced() {
-		// Not knowing the provider workspaces yet is not "not a provider".
+	if !r.Index.HasSynced() || (r.Claims != nil && !r.Claims.HasSynced()) {
+		// Not knowing the provider workspaces or the other declarations yet
+		// is not "not a provider" or "no conflict".
 		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 	}
 
 	url, cond := r.decide(cluster, ep)
+	// Only a declaration that passes everything else claims its types.
+	if cond.Status == metav1.ConditionTrue && r.Claims != nil {
+		typ, owner, err := r.Claims.Claim(ctx, cluster, ep.Spec.Types)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if typ != "" {
+			msg := "type " + typ + " belongs to the provider workspace " + owner + "; only a platform operator can hand it over, in its EventTypeClaim"
+			if owner == "" {
+				msg = "type " + typ + " has no owner; a platform operator has to assign it in its EventTypeClaim"
+			}
+			url, cond = "", metav1.Condition{
+				Status:  metav1.ConditionFalse,
+				Reason:  providersv1alpha1.ReasonTypeConflict,
+				Message: msg,
+			}
+		}
+	}
 	cond.Type = "Ready"
 	cond.ObservedGeneration = ep.Generation
 
@@ -100,11 +137,20 @@ func (r *Reconciler) decide(cluster string, ep *providersv1alpha1.EventPublisher
 		}
 	}
 	for _, t := range ep.Spec.Types {
-		if strings.HasPrefix(t, contract.ReservedTypePrefix) {
+		if contract.IsReservedType(t) {
 			return "", metav1.Condition{
 				Status:  metav1.ConditionFalse,
 				Reason:  providersv1alpha1.ReasonReservedType,
-				Message: "type " + t + " starts with " + contract.ReservedTypePrefix + ", which is reserved for the platform",
+				Message: "type " + t + " is, or looks like, " + contract.ReservedTypePrefix + "*, which is reserved for the platform",
+			}
+		}
+	}
+	for _, sa := range ep.Spec.ServiceAccounts {
+		if ns, _, _ := strings.Cut(sa, "/"); slices.Contains(r.DeniedNamespaces, ns) {
+			return "", metav1.Condition{
+				Status:  metav1.ConditionFalse,
+				Reason:  providersv1alpha1.ReasonServiceAccountNotAllowed,
+				Message: "ServiceAccount " + sa + " is in namespace " + ns + ", which is shared; run the provider in a namespace of its own",
 			}
 		}
 	}

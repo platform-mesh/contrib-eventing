@@ -30,8 +30,16 @@ type Declarations interface {
 	HasSynced() bool
 }
 
-// Bindings knows which orgs bound a provider.
+// Claims tell which provider workspace owns an event type.
+type Claims interface {
+	Owner(typ string) (string, bool)
+	HasSynced() bool
+}
+
+// Bindings knows which workspaces are providers and which orgs bound them.
 type Bindings interface {
+	// IsProvider reports whether the workspace is a provider workspace.
+	IsProvider(cluster string) bool
 	// Allowed reports whether the org bound the APIExport apiExport of the
 	// provider workspace.
 	Allowed(providerCluster, apiExport, org, account string) bool
@@ -41,10 +49,16 @@ type Bindings interface {
 // Providers is what the ingress checks provider events against.
 type Providers struct {
 	Declarations Declarations
+	Claims       Claims
 	Bindings     Bindings
+	// DeniedNamespaces are runtime namespaces whose ServiceAccounts never
+	// publish for providers, whatever a declaration says.
+	DeniedNamespaces []string
 }
 
-func (p *Providers) synced() bool { return p.Declarations.HasSynced() && p.Bindings.HasSynced() }
+func (p *Providers) synced() bool {
+	return p.Declarations.HasSynced() && p.Claims.HasSynced() && p.Bindings.HasSynced()
+}
 
 // serveProvider checks an event a provider sends, in this order: the
 // declaration and the sender (403), the type (403), the org (400, 403). The
@@ -64,7 +78,12 @@ func (h *Handler) serveProvider(w http.ResponseWriter, r *http.Request, sender, 
 
 	decl, found := h.Providers.Declarations.Get(cluster, name)
 	sa := serviceAccountName(sender)
-	if !found || !decl.Ready || sa == "" || !slices.Contains(decl.ServiceAccounts, sa) {
+	ns, _, _ := strings.Cut(sa, "/")
+	// Ready is status, which the admin of the provider's workspace can write
+	// too. So the ingress checks itself what it can: here that the workspace
+	// is still a provider's, below the types and their owner.
+	if !found || !decl.Ready || !h.Providers.Bindings.IsProvider(cluster) || sa == "" ||
+		!slices.Contains(decl.ServiceAccounts, sa) || slices.Contains(h.Providers.DeniedNamespaces, ns) {
 		// One answer for all three, so a sender learns nothing about other
 		// providers' declarations.
 		h.Log.Info().Str("sender", sender).Str("cluster", cluster).Str("publisher", name).Msg("rejected sender")
@@ -77,9 +96,28 @@ func (h *Handler) serveProvider(w http.ResponseWriter, r *http.Request, sender, 
 		http.Error(w, "not a CloudEvent: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	if strings.HasPrefix(e.Type(), contract.ReservedTypePrefix) || !slices.Contains(decl.Types, e.Type()) {
+	if contract.IsReservedType(e.Type()) || !slices.Contains(decl.Types, e.Type()) {
 		h.Log.Info().Str("sender", sender).Str("cluster", cluster).Str("type", e.Type()).Msg("rejected type")
 		http.Error(w, "type "+e.Type()+" is not declared by this publisher", http.StatusForbidden)
+		return
+	}
+	// Checked here as well as by the controller: the ingress doesn't rely on
+	// status alone for who owns a type. The controller claims a declaration's
+	// types before it accepts it, so a missing claim is one the ingress
+	// hasn't seen yet, or one an operator just deleted.
+	owner, claimed := h.Providers.Claims.Owner(e.Type())
+	if !claimed {
+		http.Error(w, "type "+e.Type()+" is not claimed yet", http.StatusServiceUnavailable)
+		return
+	}
+	if owner == "" {
+		h.Log.Info().Str("sender", sender).Str("cluster", cluster).Str("type", e.Type()).Msg("rejected type without an owner")
+		http.Error(w, "type "+e.Type()+" has no owner; a platform operator has to assign it", http.StatusForbidden)
+		return
+	}
+	if owner != cluster {
+		h.Log.Info().Str("sender", sender).Str("cluster", cluster).Str("type", e.Type()).Str("owner", owner).Msg("rejected type of another provider")
+		http.Error(w, "type "+e.Type()+" belongs to another provider", http.StatusForbidden)
 		return
 	}
 	org, _ := e.Extensions()[contract.OrgExtension].(string)

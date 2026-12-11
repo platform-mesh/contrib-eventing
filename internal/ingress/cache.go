@@ -10,12 +10,15 @@ import (
 	"crypto/sha256"
 	"sync"
 	"time"
+
+	"github.com/go-jose/go-jose/v4/jwt"
+	"golang.org/x/sync/singleflight"
 )
 
 // CachingAuthenticator remembers successful authentications for a short
 // while, so a publisher sending many events does not cost a TokenReview each.
 // Failures are never cached. Only a hash of the token is kept. A token that is
-// revoked stays accepted for at most TTL.
+// revoked stays accepted for at most TTL, and none past its exp.
 type CachingAuthenticator struct {
 	next    Authenticator
 	ttl     time.Duration
@@ -24,7 +27,13 @@ type CachingAuthenticator struct {
 
 	mu      sync.Mutex
 	entries map[[sha256.Size]byte]cacheEntry
+
+	// inflight lets concurrent misses for the same token share one review.
+	inflight singleflight.Group
 }
+
+// reviewTimeout bounds a review that no single caller's context bounds.
+const reviewTimeout = 10 * time.Second
 
 type cacheEntry struct {
 	user    string
@@ -52,21 +61,59 @@ func (c *CachingAuthenticator) Authenticate(ctx context.Context, token string) (
 	}
 	c.mu.Unlock()
 
-	// Not holding the lock here: concurrent misses for the same token may
-	// review it twice, which is cheaper than serialising all reviews.
-	user, err := c.next.Authenticate(ctx, token)
-	if err != nil {
-		return "", err
+	// Not holding the lock here, so reviews of different tokens run in
+	// parallel; concurrent misses for the same token share one review. It
+	// doesn't run on the context of the caller that started it: the others
+	// wait for it too, and that caller hanging up must not fail theirs.
+	review := c.inflight.DoChan(string(key[:]), func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reviewTimeout)
+		defer cancel()
+		user, err := c.next.Authenticate(ctx, token)
+		if err == nil {
+			c.store(key, token, user)
+		}
+		return user, err
+	})
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case res := <-review:
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return res.Val.(string), nil
 	}
+}
 
+// store caches a successful review. It runs as part of the review, so the
+// result is kept even if every caller waiting for it hung up.
+func (c *CachingAuthenticator) store(key [sha256.Size]byte, token, user string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.now()
 	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxSize {
 		c.evict(now)
 	}
-	c.entries[key] = cacheEntry{user: user, expires: now.Add(c.ttl)}
-	return user, nil
+	expires := now.Add(c.ttl)
+	if exp, ok := tokenExpiry(token); ok && exp.Before(expires) {
+		expires = exp
+	}
+	c.entries[key] = cacheEntry{user: user, expires: expires}
+}
+
+// tokenExpiry reads exp from a JWT without checking its signature. That is
+// fine here: next has accepted the token, and exp only ever shortens how long
+// it stays cached.
+func tokenExpiry(token string) (time.Time, bool) {
+	tok, err := jwt.ParseSigned(token, signatureAlgorithms)
+	if err != nil {
+		return time.Time{}, false
+	}
+	var claims jwt.Claims
+	if err := tok.UnsafeClaimsWithoutVerification(&claims); err != nil || claims.Expiry == nil {
+		return time.Time{}, false
+	}
+	return claims.Expiry.Time(), true
 }
 
 // evict drops all expired entries; if none were expired it drops the one that

@@ -29,11 +29,16 @@ spec:
             - ingress
             - --publishers={{ join "," $publishers }}
             - --broker-ingress={{ .Values.knative.brokerIngress }}
+            {{- with .Values.providers.deniedNamespaces }}
+            - --provider-denied-namespaces={{ join "," . }}
+            {{- end }}
             {{- if .Values.core.kubeconfigSecret }}
             # Providers publish at /providers/<cluster>/<name>: their
             # EventPublishers come from eventing's workspace, the bindings of
             # their exports from the core export.
-            - --kcp-kubeconfig=/kcp/{{ .Values.kcp.kubeconfigKey }}
+            # Its own kubeconfig, read-only for the providers export, which
+            # the subscription controller writes; not eventing's admin one.
+            - --kcp-kubeconfig=/kcp/kubeconfig
             - --core-kubeconfig=/core/kubeconfig
             {{- end }}
           env:
@@ -54,8 +59,11 @@ spec:
           {{- end }}
       {{- if .Values.core.kubeconfigSecret }}
       volumes:
+        # The whole Secret, because the kubeconfig reads the renewed token from
+        # the file next to it. Optional: on a new install it comes after the
+        # ingress starts.
         - name: kcp
-          secret: {secretName: {{ .Values.kcp.kubeconfigSecret }}}
+          secret: {secretName: {{ include "eventing.ingressKCPSecret" . }}, optional: true}
         - name: core
           secret: {secretName: {{ .Values.core.kubeconfigSecret }}}
       {{- end }}
@@ -75,8 +83,10 @@ spec:
 {{- if .Values.httpRoute.enabled }}
 ---
 # Makes the ingress reachable from outside the cluster through the platform's
-# Gateway. The terminate-services listener takes routes from any namespace for
-# hosts below services.<domain>.
+# Gateway. Only needed for publishers outside the cluster; the adapters and
+# providers in the runtime cluster post to the Service. The terminate-services
+# listener takes routes from any namespace for hosts below services.<domain>,
+# so the policy below keeps other namespaces off our host.
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
@@ -91,4 +101,42 @@ spec:
     - backendRefs:
         - name: {{ include "eventing.name" $c }}
           port: 80
+{{- $host := printf "eventing.services.%s" .Values.httpRoute.baseDomain }}
+{{- $policy := printf "%s-%s-route-host" .Release.Namespace .Release.Name }}
+---
+# The listener takes routes from any namespace, and a route with a longer path
+# wins across namespaces. Without this policy, anyone who can create an
+# HTTPRoute could take /providers on our host and collect publishers' tokens.
+# Only routes in our namespace may name the host, or a wildcard that covers it.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policy }}
+  labels:
+    {{- include "eventing.labels" $c | nindent 4 }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [gateway.networking.k8s.io]
+        apiVersions: ["*"]
+        operations: [CREATE, UPDATE]
+        resources: [httproutes, grpcroutes]
+  validations:
+    - expression: >-
+        request.namespace == '{{ .Release.Namespace }}' ||
+        !has(object.spec.hostnames) ||
+        object.spec.hostnames.all(h, h != '{{ $host }}' &&
+          !(h.startsWith('*.') && '{{ $host }}'.endsWith(h.substring(1))))
+      message: "{{ $host }} belongs to eventing in namespace {{ .Release.Namespace }}"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $policy }}
+  labels:
+    {{- include "eventing.labels" $c | nindent 4 }}
+spec:
+  policyName: {{ $policy }}
+  validationActions: [Deny]
 {{- end }}

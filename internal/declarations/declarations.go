@@ -10,7 +10,10 @@ package declarations
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	providersv1alpha1 "github.com/platform-mesh/contrib-eventing/api/providers/v1alpha1"
 	"go.platform-mesh.io/golang-commons/logger"
@@ -41,6 +44,9 @@ type Declaration struct {
 	ServiceAccounts []string
 	APIExport       string
 	Types           []string
+	// Created is when the EventPublisher was created. Of the declarations of
+	// a type nobody has claimed, the oldest gets it (see Declarers).
+	Created time.Time
 }
 
 // Store is safe for concurrent use.
@@ -70,8 +76,14 @@ func (s *Store) init() {
 }
 
 // Start watches the EventPublishers until ctx is done.
+//
+// A Store from New can be used before Start: it reports not synced until then.
 func (s *Store) Start(ctx context.Context) error {
-	s.init()
+	s.mu.Lock()
+	if s.byName == nil {
+		s.init()
+	}
+	s.mu.Unlock()
 	scheme := runtime.NewScheme()
 	utilruntime.Must(kcpapisv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(providersv1alpha1.AddToScheme(scheme))
@@ -140,6 +152,35 @@ func (s *Store) Get(cluster, name string) (Declaration, bool) {
 	return d, ok
 }
 
+// Declarer is an EventPublisher that declares a type.
+type Declarer struct {
+	Cluster, Name string
+	Created       time.Time
+}
+
+// Declarers returns the EventPublishers that declare the type, oldest first,
+// ties broken by cluster/name. Who owns a type is recorded in its
+// EventTypeClaim; the declarers decide who gets a type nobody has claimed.
+func (s *Store) Declarers(typ string) []Declarer {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []Declarer
+	for key, d := range s.byName {
+		if !slices.Contains(d.Types, typ) {
+			continue
+		}
+		cluster, name, _ := strings.Cut(key, "/")
+		out = append(out, Declarer{Cluster: cluster, Name: name, Created: d.Created})
+	}
+	slices.SortFunc(out, func(a, b Declarer) int {
+		if c := a.Created.Compare(b.Created); c != 0 {
+			return c
+		}
+		return strings.Compare(a.Cluster+"/"+a.Name, b.Cluster+"/"+b.Name)
+	})
+	return out
+}
+
 func (s *Store) set(obj any) {
 	ep, ok := obj.(*providersv1alpha1.EventPublisher)
 	if !ok {
@@ -157,6 +198,7 @@ func (s *Store) set(obj any) {
 		ServiceAccounts: ep.Spec.ServiceAccounts,
 		APIExport:       ep.Spec.APIExport,
 		Types:           ep.Spec.Types,
+		Created:         ep.CreationTimestamp.Time,
 	}
 	s.mu.Lock()
 	s.byName[cluster+"/"+ep.Name] = d
