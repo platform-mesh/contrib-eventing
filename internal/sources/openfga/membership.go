@@ -5,7 +5,11 @@ SPDX-License-Identifier: Apache-2.0
 
 package openfga
 
-import "strings"
+import (
+	"context"
+	"slices"
+	"strings"
+)
 
 // accountType is the OpenFGA type Platform Mesh uses for accounts. Role objects
 // of other types (for example roles on APIExports) are not memberships.
@@ -37,4 +41,27 @@ func parseMembership(k TupleKey) (membership, bool) {
 		return membership{}, false
 	}
 	return membership{cluster: parts[1], account: parts[2], role: parts[3], user: strings.TrimPrefix(k.User, "user:")}, true
+}
+
+// UserOrgs returns, sorted, the orgs where the user has a role on an account.
+// stores are the org stores by name, as StoreIDs returns them.
+func UserOrgs(ctx context.Context, fga *Client, stores map[string]string, skip []string, userID string) ([]string, error) {
+	var orgs []string
+	for org, storeID := range stores {
+		if slices.Contains(skip, org) {
+			continue
+		}
+		tuples, err := fga.ReadUser(ctx, storeID, "user:"+userID, "role")
+		if err != nil {
+			return nil, err
+		}
+		if slices.ContainsFunc(tuples, func(t TupleKey) bool {
+			m, ok := parseMembership(t)
+			return ok && m.user == userID
+		}) {
+			orgs = append(orgs, org)
+		}
+	}
+	slices.Sort(orgs)
+	return orgs, nil
 }

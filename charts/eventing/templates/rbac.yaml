@@ -30,6 +30,7 @@ subjects:
   - {kind: ServiceAccount, name: {{ $controller }}, namespace: {{ .Release.Namespace }}}
 {{- $adapters := list "openfga-adapter" }}
 {{- if .Values.keycloak.readerSecret }}{{ $adapters = append $adapters "keycloak-adapter" }}{{ end }}
+{{- if .Values.sci.auditLogSecret }}{{ $adapters = append $adapters "sci-adapter" }}{{ end }}
 {{- range $adapters }}
 {{- $name := include "eventing.name" (dict "ctx" $ "component" .) }}
 ---

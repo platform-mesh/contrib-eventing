@@ -22,6 +22,8 @@ import (
 
 	"github.com/platform-mesh/contrib-eventing/internal/contract"
 	"github.com/platform-mesh/contrib-eventing/internal/keycloak"
+	"github.com/platform-mesh/contrib-eventing/internal/sci"
+	"github.com/platform-mesh/contrib-eventing/internal/sci/scitest"
 	"go.platform-mesh.io/golang-commons/logger/testlogger"
 )
 
@@ -78,6 +80,42 @@ func TestKeycloakProfiles(t *testing.T) {
 	p, err = bySub.Profile(ctx, "acme", "k-alice")
 	require.NoError(t, err)
 	assert.Equal(t, Profile{Email: "alice@example.com", FirstName: "Alice", LastName: "Liddell"}, p)
+}
+
+func TestSCIProfiles(t *testing.T) {
+	f := scitest.NewSCIM()
+	f.Add(scitest.User("u-alice", "P000001", "alice@example.com", "Alice", "Liddell"))
+	f.Add(scitest.User("u-bob", "P000002", "bob@example.com", "", ""))
+	srv := httptest.NewServer(f)
+	defer srv.Close()
+	scim := sci.NewSCIM(context.Background(), srv.URL, "reader", "s3cret")
+	ctx := context.Background()
+
+	byEmail := NewSCIProfiles(scim, sci.AttrEmail, time.Minute)
+	p, err := byEmail.Profile(ctx, "acme", "alice@example.com")
+	require.NoError(t, err)
+	assert.Equal(t, Profile{Email: "alice@example.com", FirstName: "Alice", LastName: "Liddell"}, p)
+	p, err = byEmail.Profile(ctx, "acme", "nobody@example.com")
+	require.NoError(t, err)
+	assert.Empty(t, p, "an unknown user has nothing")
+
+	// Found users with names are remembered, others read again.
+	reads := f.Reads()
+	_, _ = byEmail.Profile(ctx, "beta", "alice@example.com")
+	assert.Equal(t, reads, f.Reads(), "the same tenant for every org")
+	_, _ = byEmail.Profile(ctx, "acme", "bob@example.com")
+	_, _ = byEmail.Profile(ctx, "acme", "bob@example.com")
+	assert.Equal(t, reads+2, f.Reads(), "a user without names is read again")
+
+	// Under sub the id is the attribute IAS sends as subject.
+	byUserID := NewSCIProfiles(scim, sci.AttrUserID, time.Minute)
+	p, err = byUserID.Profile(ctx, "acme", "P000001")
+	require.NoError(t, err)
+	assert.Equal(t, Profile{Email: "alice@example.com", FirstName: "Alice", LastName: "Liddell"}, p)
+
+	f.Fail(http.StatusServiceUnavailable)
+	_, err = NewSCIProfiles(scim, sci.AttrUserUUID, time.Minute).Profile(ctx, "acme", "u-alice")
+	require.Error(t, err)
 }
 
 func TestSnapshotProfiles(t *testing.T) {

@@ -26,6 +26,10 @@ spec:
             - --user-claim={{ .Values.userClaim }}
             - --openfga-url={{ .Values.openfga.url }}
             - --keycloak-url={{ .Values.keycloak.url }}
+            {{- if .Values.sci.readerSecret }}
+            - --sci-url={{ .Values.sci.url }}
+            - --subject-attribute={{ .Values.sci.subjectAttribute }}
+            {{- end }}
             - --ingress-url={{ include "eventing.ingressURL" . }}
             {{- if .Values.core.kubeconfigSecret }}
             - --core-kubeconfig=/kcp/kubeconfig
@@ -44,6 +48,9 @@ spec:
             {{- end }}
             {{- if .Values.keycloak.readerSecret }}
             - {name: keycloak, mountPath: /var/run/secrets/keycloak, readOnly: true}
+            {{- end }}
+            {{- if .Values.sci.readerSecret }}
+            - {name: sci, mountPath: /var/run/secrets/sci, readOnly: true}
             {{- end }}
           securityContext:
             {{- include "eventing.containerSecurityContext" . | nindent 12 }}
@@ -65,4 +72,9 @@ spec:
         # Without it member snapshots have no names.
         - name: keycloak
           secret: {secretName: {{ .Values.keycloak.readerSecret }}, optional: true}
+        {{- end }}
+        {{- if .Values.sci.readerSecret }}
+        # Read Users only.
+        - name: sci
+          secret: {secretName: {{ .Values.sci.readerSecret }}}
         {{- end }}

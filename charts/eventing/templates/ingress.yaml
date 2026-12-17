@@ -3,6 +3,9 @@
 {{- if .Values.keycloak.readerSecret }}
 {{- $publishers = append $publishers (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "eventing.name" (dict "ctx" . "component" "keycloak-adapter"))) }}
 {{- end }}
+{{- if .Values.sci.auditLogSecret }}
+{{- $publishers = append $publishers (printf "system:serviceaccount:%s:%s" .Release.Namespace (include "eventing.name" (dict "ctx" . "component" "sci-adapter"))) }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

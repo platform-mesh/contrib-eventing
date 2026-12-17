@@ -45,7 +45,7 @@ func runKeycloakAdapter(_ *cobra.Command, _ []string) { // coverage-ignore
 	if cfg.UserClaim != kcadapter.ClaimEmail && cfg.UserClaim != kcadapter.ClaimSub {
 		log.Fatal().Str("userClaim", cfg.UserClaim).Msg("--user-claim must be email or sub")
 	}
-	clientID, secret, err := keycloak.ReadCredentials(cfg.ClientIDFile, cfg.ClientSecretFile)
+	clientID, secret, err := config.ReadCredentials(cfg.ClientIDFile, cfg.ClientSecretFile)
 	if err != nil {
 		log.Fatal().Err(err).Msg("unable to read the Keycloak client credentials")
 	}

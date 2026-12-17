@@ -51,8 +51,8 @@ type User struct {
 	LastName  string `json:"lastName,omitempty"`
 }
 
-// UserLoggedIn is a login in one of the org's realms. It has no IP address,
-// session or client.
+// UserLoggedIn is a login of a user of the org. It has no IP address, session
+// or client.
 type UserLoggedIn struct {
 	Org  string `json:"org"`
 	User User   `json:"user"`
@@ -153,10 +153,11 @@ func MembersSnapshot(m AccountMembers, changeKey string, at time.Time) (cloudeve
 	return newEvent(TypeAccountMembers, m.Org, "accounts/"+m.AccountID, id(m.Org, TypeAccountMembers, changeKey, string(data)), at, m)
 }
 
-// LoggedIn builds a login event. keycloakEventID is the id of the stored
-// Keycloak event, so a repeat gives the same event id. at is the login time.
-func LoggedIn(org string, user User, keycloakEventID string, at time.Time) (cloudevents.Event, error) {
-	return newEvent(TypeUserLoggedIn, org, "users/"+user.ID, id(org, "keycloak", keycloakEventID), at, UserLoggedIn{Org: org, User: user})
+// LoggedIn builds a login event. source names the identity provider and
+// sourceEventID the login there, so a repeat gives the same event id. at is the
+// login time.
+func LoggedIn(org string, user User, source, sourceEventID string, at time.Time) (cloudevents.Event, error) {
+	return newEvent(TypeUserLoggedIn, org, "users/"+user.ID, id(org, source, sourceEventID), at, UserLoggedIn{Org: org, User: user})
 }
 
 // Created builds a user created event. changeKey identifies the change that

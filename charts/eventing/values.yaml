@@ -30,6 +30,27 @@ keycloak:
   url: http://keycloak-service.platform-mesh-system.svc.cluster.local:8080/keycloak
   readerSecret: ""
 
+# SAP Cloud Identity Services (IAS) in place of Keycloak, see the README.
+# readerSecret: a system administrator of the tenant with only Read Users, as a
+# Secret with client_id and client_secret; it gives names to member events.
+# auditLogSecret: a Secret with key.json, the auditlog-management service key
+# of the subaccount the tenant writes its audit log to; it gives login events.
+sci:
+  # https://<tenant>.accounts.ondemand.com
+  url: ""
+  readerSecret: ""
+  auditLogSecret: ""
+  # With userClaim sub: the IAS attribute the platform's application sends as
+  # subject, userId, userUuid or email.
+  subjectAttribute: ""
+  # Audit log category of IAS logins. Empty reads all, for subaccounts that
+  # can't filter.
+  category: audit.security-events
+  # Logins show up in the audit log minutes late. Each read starts this far
+  # back; a login that shows up later is lost. The logins within it are kept in
+  # a ConfigMap, at most about 16,000 (1 MiB).
+  overlap: 30m
+
 openfga:
   url: http://openfga.platform-mesh-system.svc.cluster.local:8080
 

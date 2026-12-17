@@ -20,7 +20,7 @@ fail() { printf '  FAIL  %s\n' "$*"; failed=1; }
 
 namespaces=(eventing-demo-sink knative-eventing nats-io)
 # Eventing shares its namespace with the platform, so only its own objects there.
-own_configmaps=(eventing-openfga-adapter-state eventing-keycloak-adapter-state eventing-keycloak-reader-stopgap)
+own_configmaps=(eventing-openfga-adapter-state eventing-keycloak-adapter-state eventing-sci-adapter-state eventing-keycloak-reader-stopgap)
 own_secrets=(contrib-eventing-core "$PROVIDER-provider-kubeconfig" sample-provider-provider-kubeconfig)
 
 objects() {

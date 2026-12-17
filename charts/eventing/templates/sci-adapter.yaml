@@ -1,0 +1,59 @@
+{{- if .Values.sci.auditLogSecret }}
+{{- $c := dict "ctx" . "component" "sci-adapter" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "eventing.name" $c }}
+  labels:
+    {{- include "eventing.labels" $c | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "eventing.selectorLabels" $c | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "eventing.selectorLabels" $c | nindent 8 }}
+    spec:
+      serviceAccountName: {{ include "eventing.name" $c }}
+      {{- include "eventing.podSpec" . | nindent 6 }}
+      containers:
+        - name: adapter
+          image: {{ include "eventing.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - sci-adapter
+            - --user-claim={{ .Values.userClaim }}
+            - --sci-url={{ .Values.sci.url }}
+            - --subject-attribute={{ .Values.sci.subjectAttribute }}
+            - --audit-log-category={{ .Values.sci.category }}
+            - --overlap={{ .Values.sci.overlap }}
+            - --openfga-url={{ .Values.openfga.url }}
+            - --ingress-url={{ include "eventing.ingressURL" . }}
+          env:
+            - name: POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          volumeMounts:
+            - {name: token, mountPath: /var/run/secrets/contrib-eventing, readOnly: true}
+            - {name: sci, mountPath: /var/run/secrets/sci, readOnly: true}
+            - {name: audit-log, mountPath: /var/run/secrets/sci-audit-log, readOnly: true}
+          securityContext:
+            {{- include "eventing.containerSecurityContext" . | nindent 12 }}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        # A token only the ingress accepts.
+        - name: token
+          projected:
+            sources:
+              - serviceAccountToken: {path: token, audience: contrib-eventing, expirationSeconds: 3600}
+        # Read Users only.
+        - name: sci
+          secret: {secretName: {{ .Values.sci.readerSecret }}}
+        # The whole Secret, so a rotated key arrives without a restart.
+        - name: audit-log
+          secret: {secretName: {{ .Values.sci.auditLogSecret }}}
+{{- end }}

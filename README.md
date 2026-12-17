@@ -19,7 +19,7 @@ flowchart LR
 
 OpenFGA can't send events, so the adapter reads its changelog and turns a change like "Alice became member of team-a" into an event. A platform admin creates a Subscription in the eventing workspace in kcp (which events, which URL), and delivery sends matching events there, with retries. There is one stream for the whole platform; every event names the org it belongs to.
 
-A second adapter reads Keycloak's event store and sends an event after every login. Later more systems get adapters (kcp), and providers will be able to send their own events too.
+A second adapter reads Keycloak's event store and sends an event after every login; with SAP Cloud Identity Services instead, a third one reads the logins from the SAP BTP audit log. Later more systems get adapters (kcp), and providers will be able to send their own events too.
 
 More detail: [architecture](docs/architecture.md), [event contract](docs/contract.md), [receiving events](docs/subscribing.md), [security](docs/security.md), [decisions](docs/adr/).
 
@@ -36,7 +36,8 @@ More detail: [architecture](docs/architecture.md), [event contract](docs/contrac
   optional Keycloak part also their first and last names; a user's first login
   then sends the snapshots of their accounts, too.
 - With the optional Keycloak part, a login event after every login to an org's
-  Keycloak realm, with the user's email and names.
+  Keycloak realm, with the user's email and names. With SAP Cloud Identity
+  Services instead, the same from its audit log, minutes late.
 - An event when a user joins an org (their first role in it, an invite
   included) or leaves it (their last role removed), read from OpenFGA.
 - Subscriptions for platform admins, covering all orgs or some of them, with
@@ -111,6 +112,32 @@ Put the client's credentials in the Secret `contrib-eventing-keycloak-reader`
 `keycloak.readerSecret: contrib-eventing-keycloak-reader`; the chart refuses to
 install if that Secret is missing. Platform Mesh doesn't make these settings
 itself, so an org created later needs them too.
+
+#### With SAP Cloud Identity Services
+
+When the platform signs in through SAP Cloud Identity Services (IAS) instead,
+eventing reads names from its user directory and logins from the SAP BTP audit
+log the tenant writes to. Keycloak and IAS can't be set together.
+
+- **Names.** In the IAS admin console, add a system as administrator with only
+  the `Read Users` authorization and a client secret. Put its credentials in
+  the Secret `contrib-eventing-sci-reader` (keys `client_id`, `client_secret`)
+  and set `sci.url: https://<tenant>.accounts.ondemand.com` and
+  `sci.readerSecret: contrib-eventing-sci-reader`. With `userClaim: sub`, also
+  set `sci.subjectAttribute` to what the platform's application in IAS sends
+  as subject: `userId` (the default there), `userUuid` or `email`.
+- **Logins.** Connect the tenant's audit log to a BTP subaccount in the
+  matching region (Audit and Change Logs in the IAS admin console), create an
+  `auditlog-management` instance (plan `default`) there and a service key.
+  Put the key's credentials JSON in the Secret `contrib-eventing-sci-audit-log`
+  as `key.json` and set `sci.auditLogSecret: contrib-eventing-sci-audit-log`.
+  SAP asks to recreate the key at least every 90 days; replacing the Secret is
+  enough, the adapter reads it again for every token. If the subaccount can't
+  filter by category (custom retention, sovereign cloud), set `sci.category: ""`.
+
+Logins show up in the audit log minutes late, so each read starts `sci.overlap`
+(30 minutes) back, and a login later than that is lost. A login goes to every
+org the user has a role in.
 
 Subscriptions go into eventing's workspace, which a platform admin finds in
 `root:providers`:

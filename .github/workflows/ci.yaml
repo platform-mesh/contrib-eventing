@@ -67,11 +67,12 @@ jobs:
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - run: helm lint --strict charts/eventing -f charts/eventing/ci/test-values.yaml
       # The chart refuses to render without Knative and its NATS channel. With
-      # and without the Keycloak adapter.
+      # the Keycloak adapter, with none, and with SAP Cloud Identity Services.
       - run: |
-          for secret in contrib-eventing-keycloak-reader ""; do
+          for set in keycloak.readerSecret=contrib-eventing-keycloak-reader keycloak.readerSecret= \
+            sci.url=https://tenant.accounts.ondemand.com,sci.readerSecret=contrib-eventing-sci-reader,sci.auditLogSecret=contrib-eventing-sci-audit-log; do
             helm template eventing charts/eventing -n platform-mesh-system \
-              -f charts/eventing/ci/test-values.yaml --set keycloak.readerSecret="$secret" \
+              -f charts/eventing/ci/test-values.yaml --set "$set" \
               -a eventing.knative.dev/v1/Broker \
               -a eventing.knative.dev/v1/Trigger \
               -a messaging.knative.dev/v1alpha1/NatsJetStreamChannel >/dev/null

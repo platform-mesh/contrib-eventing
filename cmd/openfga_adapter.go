@@ -16,6 +16,7 @@ import (
 	"github.com/platform-mesh/contrib-eventing/internal/config"
 	"github.com/platform-mesh/contrib-eventing/internal/keycloak"
 	"github.com/platform-mesh/contrib-eventing/internal/publish"
+	"github.com/platform-mesh/contrib-eventing/internal/sci"
 	"github.com/platform-mesh/contrib-eventing/internal/sources/openfga"
 	pmcontext "go.platform-mesh.io/golang-commons/context"
 
@@ -74,7 +75,13 @@ func runOpenFGAAdapter(_ *cobra.Command, _ []string) { // coverage-ignore
 			return pub.Publish(ctx, cfg.IngressURL, e)
 		},
 	}
-	if kc := keycloakClient(ctx, cfg.KeycloakConfig); kc != nil {
+	if cfg.SCI.URL != "" {
+		if _, _, err := config.ReadCredentials(cfg.ClientIDFile, cfg.ClientSecretFile); err == nil {
+			log.Fatal().Msg("names come from Keycloak or from SAP Cloud Identity Services, not both: remove the Keycloak reader's Secret or unset --sci-url")
+		}
+		scim, attr := sciDirectory(ctx, cfg.SCI, cfg.UserClaim)
+		a.Profiles = openfga.NewSCIProfiles(scim, attr, cfg.NameTTL)
+	} else if kc := keycloakClient(ctx, cfg.KeycloakConfig); kc != nil {
 		a.Profiles = &openfga.KeycloakProfiles{Users: &keycloak.Users{Client: kc, TTL: cfg.NameTTL}, UserClaim: cfg.UserClaim}
 		a.Logins = &openfga.KeycloakLogins{KC: kc, UserClaim: cfg.UserClaim}
 	}
@@ -88,7 +95,7 @@ func runOpenFGAAdapter(_ *cobra.Command, _ []string) { // coverage-ignore
 			log.Fatal().Err(err).Msg("unable to watch account paths")
 		}
 	}
-	log.Info().Str("openfga", cfg.OpenFGAURL).Bool("accountPaths", a.Paths != nil).Str("userClaim", a.UserClaim).Bool("keycloak", a.Profiles != nil).Msg("starting adapter")
+	log.Info().Str("openfga", cfg.OpenFGAURL).Bool("accountPaths", a.Paths != nil).Str("userClaim", a.UserClaim).Bool("keycloak", a.Logins != nil).Str("sci", cfg.SCI.URL).Msg("starting adapter")
 	if err := a.Run(ctx); err != nil {
 		log.Fatal().Err(err).Msg("adapter stopped")
 	}
@@ -98,10 +105,25 @@ func runOpenFGAAdapter(_ *cobra.Command, _ []string) { // coverage-ignore
 // snapshots have no names and none follow logins, which is what an install
 // without Keycloak access gets.
 func keycloakClient(ctx context.Context, cfg config.KeycloakConfig) *keycloak.Client { // coverage-ignore
-	clientID, secret, err := keycloak.ReadCredentials(cfg.ClientIDFile, cfg.ClientSecretFile)
+	clientID, secret, err := config.ReadCredentials(cfg.ClientIDFile, cfg.ClientSecretFile)
 	if err != nil {
 		log.Info().Err(err).Msg("no Keycloak access, member snapshots have no names")
 		return nil
 	}
 	return keycloak.NewClient(ctx, cfg.URL, clientID, secret)
+}
+
+// sciDirectory connects to the user directory of SAP Cloud Identity Services
+// and returns the IAS attribute that is the platform's user id. Anything
+// missing is fatal: the operator asked for it with --sci-url.
+func sciDirectory(ctx context.Context, cfg config.SCIConfig, claim string) (*sci.SCIM, string) { // coverage-ignore
+	attr, err := sci.UserAttribute(claim, cfg.SubjectAttribute)
+	if err != nil {
+		log.Fatal().Err(err).Msg("unable to map users of SAP Cloud Identity Services")
+	}
+	clientID, secret, err := config.ReadCredentials(cfg.ClientIDFile, cfg.ClientSecretFile)
+	if err != nil {
+		log.Fatal().Err(err).Msg("unable to read the SAP Cloud Identity Services client credentials")
+	}
+	return sci.NewSCIM(ctx, cfg.URL, clientID, secret), attr
 }

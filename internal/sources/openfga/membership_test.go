@@ -6,9 +6,14 @@ SPDX-License-Identifier: Apache-2.0
 package openfga
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseMembership(t *testing.T) {
@@ -37,4 +42,37 @@ func TestParseMembership(t *testing.T) {
 		_, ok := parseMembership(k)
 		assert.False(t, ok, "%+v is not a membership", k)
 	}
+}
+
+func TestUserOrgs(t *testing.T) {
+	// store-1 is the shared fake tuples; in store-2 alice only has a role
+	// that isn't on an account, store-3 fails.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/stores/store-1/"):
+			serveRead(t, w, r)
+		case strings.HasPrefix(r.URL.Path, "/stores/store-2/"):
+			_, _ = w.Write([]byte(`{"tuples": [{"key": {"user": "user:alice@example.com", "relation": "assignee", "object": "role:apis_kcp_io_apiexport/x/y/bind"}}]}`))
+		default:
+			http.Error(w, "boom", http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+	fga := &Client{BaseURL: srv.URL, HTTP: srv.Client()}
+	ctx := context.Background()
+
+	orgs, err := UserOrgs(ctx, fga, map[string]string{"acme": "store-1", "beta": "store-2", "orgs": "store-3"}, []string{"orgs"}, "alice@example.com")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"acme"}, orgs)
+
+	orgs, err = UserOrgs(ctx, fga, map[string]string{"acme": "store-1", "zeta": "store-1"}, nil, "bob@example.com")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"acme", "zeta"}, orgs, "sorted")
+
+	orgs, err = UserOrgs(ctx, fga, map[string]string{"acme": "store-1"}, nil, "nobody@example.com")
+	require.NoError(t, err)
+	assert.Empty(t, orgs)
+
+	_, err = UserOrgs(ctx, fga, map[string]string{"acme": "store-1", "broken": "store-3"}, nil, "alice@example.com")
+	require.Error(t, err)
 }

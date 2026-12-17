@@ -15,7 +15,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,20 +50,6 @@ func NewClient(ctx context.Context, baseURL, clientID, clientSecret string) *Cli
 	hc := cc.Client(ctx)
 	hc.Timeout = Timeout
 	return &Client{baseURL: baseURL, http: hc}
-}
-
-// ReadCredentials reads the client id and secret from the files of the mounted
-// Secret.
-func ReadCredentials(idFile, secretFile string) (id, secret string, err error) {
-	b, err := os.ReadFile(idFile)
-	if err != nil {
-		return "", "", err
-	}
-	s, err := os.ReadFile(secretFile)
-	if err != nil {
-		return "", "", err
-	}
-	return strings.TrimSpace(string(b)), strings.TrimSpace(string(s)), nil
 }
 
 // Realm is the part of a realm we need. ID changes when a realm is recreated.

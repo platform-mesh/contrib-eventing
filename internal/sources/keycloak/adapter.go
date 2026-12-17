@@ -158,7 +158,7 @@ func (a *Adapter) publishLogin(ctx context.Context, realm string, ev keycloak.Ev
 		a.Log.Warn().Str("org", realm).Str("eventId", ev.ID).Msg("login without a usable user id, dropped")
 		return nil
 	}
-	e, err := contract.LoggedIn(realm, user, ev.ID, time.UnixMilli(ev.Time))
+	e, err := contract.LoggedIn(realm, user, "keycloak", ev.ID, time.UnixMilli(ev.Time))
 	if err != nil {
 		return err
 	}

@@ -6,7 +6,7 @@ This page explains the parts of the eventing module and how an event travels thr
 
 Eventing tells other systems when something changes in the platform, so they don't have to poll for it.
 
-- **Sources.** An adapter watches a system of record and turns each change into an event. Today that is who is a member of which account and who joined or left an org (OpenFGA changelog), and who logged in (Keycloak event store). After a membership change it also sends the full member list of the account, with names from Keycloak where it has access, so a consumer can catch up even if it missed events.
+- **Sources.** An adapter watches a system of record and turns each change into an event. Today that is who is a member of which account and who joined or left an org (OpenFGA changelog), and who logged in (Keycloak event store, or the SAP BTP audit log for SAP Cloud Identity Services). After a membership change it also sends the full member list of the account, with names from Keycloak or SAP Cloud Identity Services where it has access, so a consumer can catch up even if it missed events.
 - **Events.** Every event has the same shape: a type, an id, the org it belongs to, and the data (CloudEvents over HTTP, see the [contract](contract.md)).
 - **Ingress.** All events enter through one front door. It checks who is sending before it accepts anything (Kubernetes token review, behind the platform's Gateway).
 - **Broker.** The broker stores each event before it says "accepted", so a restart loses nothing (Knative Eventing with a NATS JetStream channel). It keeps events for a day.
@@ -23,6 +23,7 @@ flowchart LR
   subgraph PM[Platform Mesh]
     fga[(OpenFGA)]
     kc[(Keycloak)]
+    ias[(SAP Cloud Identity Services)]
     info["AccountInfo<br/>in every account workspace"]
   end
   subgraph Admin["root:providers:eventing-&lt;id&gt;"]
@@ -31,6 +32,7 @@ flowchart LR
   subgraph Module[Eventing module]
     adapter[OpenFGA adapter]
     kcadapter[Keycloak adapter]
+    sciadapter[SCI adapter]
     ing[Ingress]
     ctrl[Subscription controller]
   end
@@ -43,7 +45,10 @@ flowchart LR
   info -. "watched through core.platform-mesh.io" .-> adapter
   kc -- "login events, names" --> kcadapter
   kc -. "names and logins, optional" .-> adapter
+  ias -- "login events (audit log), names" --> sciadapter
+  ias -. "names, optional" .-> adapter
   kcadapter -- events --> ing
+  sciadapter -- events --> ing
   adapter -- events --> ing
   ing -- checked sender --> bi
   bi -- stored --> ch
@@ -60,8 +65,9 @@ Knative be reached only from the part before it (see
 
 | Part | What it does | Who builds it |
 | --- | --- | --- |
-| OpenFGA adapter | Reads the OpenFGA changelog and turns membership changes into events, plus a snapshot of the members of each changed account and an event when a user joins or leaves the org. With Keycloak access it also sends the snapshots of a user's accounts after their first login. If it can reach Keycloak (`view-users`), the snapshot has emails and first and last names; with the `email` claim the emails are always there | us |
+| OpenFGA adapter | Reads the OpenFGA changelog and turns membership changes into events, plus a snapshot of the members of each changed account and an event when a user joins or leaves the org. With Keycloak access it also sends the snapshots of a user's accounts after their first login. If it can reach Keycloak (`view-users`) or the SAP Cloud Identity Services user directory (`Read Users`), the snapshot has emails and first and last names; with the `email` claim the emails are always there | us |
 | Keycloak adapter | Reads the login events stored by each org realm and turns them into `user.loggedin` events. Its Keycloak client only has `view-events` and `view-users` | us |
+| SCI adapter | With SAP Cloud Identity Services instead of Keycloak: reads its logins from the SAP BTP audit log and sends a `user.loggedin` event to every org the user has a role in. Reads the user directory with `Read Users` only; the OpenFGA adapter takes names from there too | us |
 | Ingress | Checks who is sending, then hands the event to the broker. Reachable through the platform's Gateway | us |
 | Subscription API | A kcp resource for platform admins in the eventing workspace: event types, optional orgs, target URL, retry settings | us |
 | Subscription controller | Checks the sink against the operator's allowlist, turns each Subscription into a Knative Trigger and reports status back | us |
@@ -136,6 +142,23 @@ logins after, all orgs together within 30 seconds, so a slow or unreachable
 Keycloak only delays the logins. Logins it doesn't get to wait for the next
 poll.
 
+With SAP Cloud Identity Services the SCI adapter does this. IAS has no org per
+login and no events of its own, only an audit log in a BTP subaccount where
+records show up minutes late:
+
+1. Every minute the adapter reads the audit log from 30 minutes (the overlap)
+   before where it got to, up to now, all pages. It keeps the ids of the logins
+   it sent within the overlap, so a record read again is not sent again, and a
+   late one is still found.
+2. For each successful login it reads the user from the tenant's user
+   directory and the orgs where they have a role from OpenFGA, and sends one
+   event per org.
+3. Only when all of them were accepted does it save how far it got, with the
+   ids, in a ConfigMap. Otherwise the next poll reads the same window again,
+   but the ids of the logins that went out are saved, so it goes on after them.
+   A record it takes for a login but can't read stops it there, with an error
+   naming the record, until the parser is fixed.
+
 ## Tenancy
 
 Subscriptions are for platform admins. They live in eventing's provider workspace `root:providers:eventing-<id>`, which the platform-mesh-operator creates for the `ManagedProvider` and which binds its own export. The export has no `APIExportPolicy`, so orgs cannot bind it.
@@ -186,6 +209,7 @@ The module does not change Platform Mesh components. It is installed through a `
 - a watch on `AccountInfo` in all workspaces through the `core.platform-mesh.io` export, for account paths: a provider connection like the one iam-service gets. Paths of deleted accounts stay in memory, so the last events about them still carry the path. A change of an account the adapter doesn't know waits up to a minute after the change for its `AccountInfo`; older changes of unknown accounts are of accounts deleted meanwhile and go out without a path. If a shard's `AccountInfo`s don't load within five minutes, the adapter stops waiting for them;
 - Knative Eventing and its NATS JetStream channel in the cluster, used by eventing only. Knative's broker ingress, the channel and the broker filter accept any event from inside the cluster, which is why our own ingress sits in front of them: NetworkPolicies let only our ingress reach the broker ingress, only the broker ingress reach the channel, and only the channel reach the broker filter. NATS has no auth, so a NetworkPolicy lets only the channel's controller and dispatcher connect to it. These parts are shared by every broker in the cluster. Our ingress runs in `platform-mesh-system`, which it shares with the platform, so any pod there with the ingress' labels can reach the broker ingress too;
 - optionally, for logins and names, read access to Keycloak: a client in the `master` realm with `view-events` and `view-users` on the org realms, and the event store of those realms switched on for logins. Platform Mesh doesn't provide them, the operator sets them up (see the README); locally `hack/steps/45-keycloak-reader.sh` does it, see the known gaps;
+- optionally, with SAP Cloud Identity Services instead of Keycloak, a system administrator of the tenant with `Read Users` and an `auditlog-management` service key of the subaccount the tenant writes its audit log to (see the README);
 - an HTTPRoute on the platform's Gateway, so publishers outside the cluster can reach the ingress.
 
 If eventing is not installed, Platform Mesh works exactly as before.

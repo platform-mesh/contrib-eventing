@@ -24,7 +24,7 @@ The details live in other pages. This one shows how they fit together. See also 
 ```mermaid
 flowchart LR
   subgraph Senders
-    ad["Platform adapters<br/>(OpenFGA, Keycloak)"]
+    ad["Platform adapters<br/>(OpenFGA, Keycloak, SCI)"]
     pr[Provider]
     ext[Publisher outside the cluster]
   end
@@ -130,7 +130,7 @@ The sender is now a user name such as `system:serviceaccount:<namespace>:<name>`
 
 ### The platform's adapters, at `/`
 
-- The sender must be on the fixed list `--publishers`. The chart fills it with the OpenFGA adapter and, if configured, the Keycloak adapter. Nobody else may post here, providers included (403).
+- The sender must be on the fixed list `--publishers`. The chart fills it with the OpenFGA adapter and, if configured, the Keycloak or SCI adapter. Nobody else may post here, providers included (403).
 - The event must parse (400) and carry `pmorg` (400).
 - Adapters are trusted for every org and type, so nothing else is checked.
 
@@ -245,7 +245,7 @@ All orgs share one broker, so separation comes from labels that can't be forged 
 
 **On the way in, every event is labelled with exactly one org (`pmorg`), and the label is checked:**
 
-- The platform's adapters take the org from where the change happened: the org's OpenFGA store, or the org's Keycloak realm. They are trusted to label correctly.
+- The platform's adapters take the org from where the change happened: the org's OpenFGA store, or the org's Keycloak realm. IAS logins have no org, so the SCI adapter sends them to the orgs where OpenFGA gives the user a role. They are trusted to label correctly.
 - A provider may only label an event with an org that bound its APIExport. An org that doesn't use a provider never gets that provider's events, even if the provider names it.
 - With `pmaccount`, the account must belong to that org, and the org or that account must have bound the provider. A binding in a sibling account doesn't count.
 - The ingress reads bindings and AccountInfos from kcp itself. The provider can't influence them.
@@ -297,7 +297,7 @@ Only if both point at the same sink. Each Subscription has its own Trigger, and 
 In NATS JetStream, for at most a day (and at most 512 MiB). Eventing doesn't encrypt them at rest. Only Knative's channel can reach NATS.
 
 **What personal data do events carry?**
-User ids (the email by default), emails, and first and last names from Keycloak where it has access. That is why sinks need the allowlist and https.
+User ids (the email by default), emails, and first and last names from Keycloak or SAP Cloud Identity Services where eventing has access. That is why sinks need the allowlist and https. The SCI adapter reads the whole audit log of its subaccount but keeps nothing of it beyond the ids of recent logins.
 
 **What happens if a provider's token is stolen?**
 The thief can send events as that provider, within its declaration, until the token expires. Projected tokens are short-lived and rotated by the kubelet. Deleting the ServiceAccount or the pod ends the token's validity at the next TokenReview, which happens at most a minute later because of the cache.

@@ -2,7 +2,7 @@
 
 This is what subscribers can rely on. It is a draft (`v1alpha1`) and may still change.
 
-Every event is a [CloudEvent 1.0](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md) delivered over HTTP. The contract does not depend on which system produced the change: today membership and user created and deleted events come from OpenFGA and login events from Keycloak, but another adapter could produce the same events from a different authorization engine or identity provider.
+Every event is a [CloudEvent 1.0](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/spec.md) delivered over HTTP. The contract does not depend on which system produced the change: today membership and user created and deleted events come from OpenFGA and login events from Keycloak or SAP Cloud Identity Services, but another adapter could produce the same events from a different authorization engine or identity provider.
 
 ## Membership events
 
@@ -137,10 +137,14 @@ to a single snapshot.
   user's Keycloak id, not those still under the email they were invited
   with. A new Subscription, or one that missed a snapshot, gets an
   account's list with that account's next change or first login.
+- **With SAP Cloud Identity Services** in place of Keycloak, names and emails
+  come from its user directory by the same rules, and `namesUnavailable` means
+  it couldn't be read. There are no snapshots after first logins: a snapshot
+  goes out only when the account's members change.
 
 ## Login events
 
-Sent after a user logged in to an org's Keycloak realm.
+Sent after a user logged in: to an org's Keycloak realm, or with SAP Cloud Identity Services (IAS) to the platform.
 
 | Type | Meaning |
 | --- | --- |
@@ -179,21 +183,44 @@ Attributes are as for membership events, with these differences:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `org` | yes | org name |
-| `user.id` | yes | the user as Platform Mesh identifies them, by the same rule as in membership events: the value of the user claim, the email by default and the Keycloak user id with `sub` |
+| `user.id` | yes | the user as Platform Mesh identifies them, by the same rule as in membership events: the value of the user claim, the email by default; with `sub` the Keycloak user id, or with IAS the attribute set as its subject |
 | `user.email` | no | the user's email, if they have one |
 | `user.firstName`, `user.lastName` | no | the user's names, if they have set them |
 
-- **Profile as of the login.** The adapter reads the user from Keycloak for
-  every login, so the email and names are current when the event is built, not
-  cached. If Keycloak can't be read, the login waits and goes out with the next
-  successful read. A user deleted before that read is sent with `user.id` only.
+- **Profile as of the login.** The adapter reads the user from the identity
+  provider for every login, so the email and names are current when the event
+  is built, not cached. If it can't be read, the login waits and goes out with
+  the next successful read. A user deleted before that read is sent with
+  `user.id` only.
 
-- **No IP address, session or client.** Keycloak records them, the event leaves them out.
-- **Org realms only.** Logins to the `welcome` and `master` realms are not published, because they have no org.
-- **Only with the bundled Keycloak, for now.** The type has no Keycloak details, so an adapter for another identity provider could send the same events, but today they only come from Keycloak's event store.
+- **No IP address, session or client.** The identity provider records them, the event leaves them out.
 - **Duplicates** share the `id`; drop them.
+
+With Keycloak:
+
+- **Org realms only.** Logins to the `welcome` and `master` realms are not published, because they have no org.
 - **Logins can be lost.** Keycloak keeps stored events for seven days by default. If the adapter is down for longer, the logins in between are never published.
 - **Nothing from before eventing was installed.** Logins in an org that existed at install time count from the install; an org created later counts from its first login.
+
+With SAP Cloud Identity Services, read from the SAP BTP audit log:
+
+- **One event per org.** IAS has one tenant for all orgs, so a login goes to
+  every org where the user has a role, each with its own `id`. A user without a
+  role in any org gets none.
+- **Minutes late.** Logins show up in the audit log minutes after they
+  happened. `time` is still when the user logged in.
+- **Logins can be lost.** Each read starts `sci.overlap` back, 30 minutes by
+  default. A login that shows up later than that is never published, and so
+  are logins older than the audit log keeps (90 days) when the adapter is down
+  longer.
+- **Up to about 500 logins a minute.** The adapter keeps every login within
+  the overlap in a ConfigMap, which holds about 16,000 (1 MiB). Above that it
+  stops with an error saying so until `sci.overlap` is shorter.
+- **Successful logins only.** Failed logins and other records are left out.
+- **User deleted before the read.** Sent with `user.id` only if the record
+  itself has the attribute the platform uses as user id, otherwise dropped
+  with a warning.
+- **Nothing from before the adapter's first start.**
 
 ## User created and deleted
 

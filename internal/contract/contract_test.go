@@ -69,7 +69,7 @@ func TestMembersSnapshot(t *testing.T) {
 
 func TestLoggedIn(t *testing.T) {
 	at := time.UnixMilli(1760000000123)
-	e, err := LoggedIn("acme", User{ID: "alice@example.com"}, "kc-event-1", at)
+	e, err := LoggedIn("acme", User{ID: "alice@example.com"}, "keycloak", "kc-event-1", at)
 	require.NoError(t, err)
 	require.NoError(t, e.Validate())
 
@@ -80,12 +80,15 @@ func TestLoggedIn(t *testing.T) {
 	assert.True(t, e.Time().Equal(at), "time is the login time")
 	assert.JSONEq(t, `{"org":"acme","user":{"id":"alice@example.com"}}`, string(e.Data()))
 
-	again, _ := LoggedIn("acme", User{ID: "alice@example.com"}, "kc-event-1", time.Unix(5, 0))
-	other, _ := LoggedIn("acme", User{ID: "alice@example.com"}, "kc-event-2", at)
-	otherOrg, _ := LoggedIn("beta", User{ID: "alice@example.com"}, "kc-event-1", at)
+	again, _ := LoggedIn("acme", User{ID: "alice@example.com"}, "keycloak", "kc-event-1", time.Unix(5, 0))
+	other, _ := LoggedIn("acme", User{ID: "alice@example.com"}, "keycloak", "kc-event-2", at)
+	otherOrg, _ := LoggedIn("beta", User{ID: "alice@example.com"}, "keycloak", "kc-event-1", at)
+	otherSource, _ := LoggedIn("acme", User{ID: "alice@example.com"}, "sci", "kc-event-1", at)
 	assert.Equal(t, e.ID(), again.ID(), "same Keycloak event, same id")
+	assert.Equal(t, "4d9c2e060c4b188c3f40c17ccd6510bb", e.ID(), "Keycloak logins keep their ids")
 	assert.NotEqual(t, e.ID(), other.ID())
 	assert.NotEqual(t, e.ID(), otherOrg.ID())
+	assert.NotEqual(t, e.ID(), otherSource.ID())
 }
 
 func TestUserCreatedDeleted(t *testing.T) {

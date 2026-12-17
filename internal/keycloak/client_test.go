@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -222,15 +221,4 @@ func TestHangingKeycloakTimesOut(t *testing.T) {
 	_, err := c.Realms(ctx)
 	require.Error(t, err)
 	assert.Less(t, time.Since(start), 2*time.Second)
-}
-
-func TestReadCredentials(t *testing.T) {
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(dir+"/client_id", []byte("reader\n"), 0o600))
-	require.NoError(t, os.WriteFile(dir+"/client_secret", []byte("s3cret\n"), 0o600))
-	id, secret, err := ReadCredentials(dir+"/client_id", dir+"/client_secret")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"reader", "s3cret"}, []string{id, secret})
-	_, _, err = ReadCredentials(dir+"/client_id", dir+"/missing")
-	assert.Error(t, err)
 }

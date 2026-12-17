@@ -145,6 +145,34 @@ func (c *KeycloakConfig) AddFlags(fs *pflag.FlagSet) {
 	fs.DurationVar(&c.NameTTL, "name-ttl", c.NameTTL, "how long member profiles are remembered for snapshots")
 }
 
+// SCIConfig is how components reach the user directory of SAP Cloud Identity
+// Services, with a system administrator that only has Read Users.
+type SCIConfig struct {
+	// URL is the tenant, https://<tenant>.accounts.ondemand.com. Empty turns it
+	// off.
+	URL string
+	// ClientIDFile and ClientSecretFile are the keys of the mounted Secret.
+	ClientIDFile     string
+	ClientSecretFile string
+	// SubjectAttribute is the IAS attribute the platform's IAS application
+	// sends as sub: userId, userUuid or email. Only with the sub claim.
+	SubjectAttribute string
+}
+
+func NewSCIConfig() SCIConfig {
+	return SCIConfig{
+		ClientIDFile:     "/var/run/secrets/sci/client_id",
+		ClientSecretFile: "/var/run/secrets/sci/client_secret",
+	}
+}
+
+func (c *SCIConfig) AddFlags(fs *pflag.FlagSet) {
+	fs.StringVar(&c.URL, "sci-url", c.URL, "SAP Cloud Identity Services tenant, https://<tenant>.accounts.ondemand.com; empty turns it off")
+	fs.StringVar(&c.ClientIDFile, "sci-client-id-file", c.ClientIDFile, "file with the client id of the system administrator that has Read Users")
+	fs.StringVar(&c.ClientSecretFile, "sci-client-secret-file", c.ClientSecretFile, "file with its client secret")
+	fs.StringVar(&c.SubjectAttribute, "subject-attribute", c.SubjectAttribute, "with --user-claim=sub, the IAS attribute the platform's application sends as subject: userId, userUuid or email")
+}
+
 type KeycloakAdapterConfig struct {
 	KeycloakConfig
 	// SkipRealms are realms that do not belong to an org.
@@ -179,6 +207,8 @@ func (c *KeycloakAdapterConfig) AddFlags(fs *pflag.FlagSet) {
 type OpenFGAAdapterConfig struct {
 	// KeycloakConfig is optional: without the secret file snapshots have no names.
 	KeycloakConfig
+	// SCI, if its URL is set, gives the names instead of Keycloak.
+	SCI        SCIConfig
 	OpenFGAURL string
 	// SkipStores are OpenFGA stores that do not belong to an org.
 	SkipStores []string
@@ -196,6 +226,7 @@ type OpenFGAAdapterConfig struct {
 func NewOpenFGAAdapterConfig() OpenFGAAdapterConfig {
 	return OpenFGAAdapterConfig{
 		KeycloakConfig: NewKeycloakConfig(),
+		SCI:            NewSCIConfig(),
 		OpenFGAURL:     "http://openfga.platform-mesh-system.svc.cluster.local:8080",
 		SkipStores:     []string{"orgs"},
 		IngressURL:     "http://eventing-ingress.platform-mesh-system.svc.cluster.local",
@@ -210,6 +241,7 @@ func NewOpenFGAAdapterConfig() OpenFGAAdapterConfig {
 
 func (c *OpenFGAAdapterConfig) AddFlags(fs *pflag.FlagSet) {
 	c.KeycloakConfig.AddFlags(fs)
+	c.SCI.AddFlags(fs)
 	fs.StringVar(&c.OpenFGAURL, "openfga-url", c.OpenFGAURL, "OpenFGA HTTP API")
 	fs.StringSliceVar(&c.SkipStores, "skip-stores", c.SkipStores, "OpenFGA stores that do not belong to an org")
 	fs.StringVar(&c.IngressURL, "ingress-url", c.IngressURL, "where to send events")
@@ -218,6 +250,60 @@ func (c *OpenFGAAdapterConfig) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&c.Namespace, "namespace", c.Namespace, "namespace of the state ConfigMap (default from POD_NAMESPACE)")
 	fs.StringVar(&c.CoreKubeconfig, "core-kubeconfig", c.CoreKubeconfig, "kubeconfig for the workspace of the core.platform-mesh.io export, to read account paths; empty leaves them out")
 	fs.StringVar(&c.CoreEndpointSlice, "core-endpointslice", c.CoreEndpointSlice, "APIExportEndpointSlice to read AccountInfo through")
+}
+
+type SCIAdapterConfig struct {
+	SCI SCIConfig
+	// UserClaim is the claim Platform Mesh uses as user id: email or sub.
+	UserClaim string
+	// AuditLogKeyFile is the auditlog-management service key, the credentials
+	// JSON.
+	AuditLogKeyFile  string
+	AuditLogCategory string
+	OpenFGAURL       string
+	// SkipStores are OpenFGA stores that do not belong to an org.
+	SkipStores []string
+	IngressURL string
+	TokenFile  string
+	Interval   time.Duration
+	// Overlap is how far back each poll reads again, for late records.
+	Overlap time.Duration
+	// MaxWindow is the most one poll reads.
+	MaxWindow time.Duration
+	// Namespace holds the adapter's state ConfigMap.
+	Namespace string
+}
+
+func NewSCIAdapterConfig() SCIAdapterConfig {
+	return SCIAdapterConfig{
+		SCI:              NewSCIConfig(),
+		UserClaim:        "email",
+		AuditLogKeyFile:  "/var/run/secrets/sci-audit-log/key.json",
+		AuditLogCategory: "audit.security-events",
+		OpenFGAURL:       "http://openfga.platform-mesh-system.svc.cluster.local:8080",
+		SkipStores:       []string{"orgs"},
+		IngressURL:       "http://eventing-ingress.platform-mesh-system.svc.cluster.local",
+		TokenFile:        "/var/run/secrets/contrib-eventing/token",
+		Interval:         time.Minute,
+		Overlap:          30 * time.Minute,
+		MaxWindow:        time.Hour,
+		Namespace:        os.Getenv("POD_NAMESPACE"),
+	}
+}
+
+func (c *SCIAdapterConfig) AddFlags(fs *pflag.FlagSet) {
+	c.SCI.AddFlags(fs)
+	fs.StringVar(&c.UserClaim, "user-claim", c.UserClaim, "claim Platform Mesh uses as user id, email or sub")
+	fs.StringVar(&c.AuditLogKeyFile, "audit-log-key-file", c.AuditLogKeyFile, "auditlog-management service key of the subaccount the IAS tenant writes its audit log to; read again for every token")
+	fs.StringVar(&c.AuditLogCategory, "audit-log-category", c.AuditLogCategory, "audit log category of IAS logins; empty reads all, for subaccounts that can't filter")
+	fs.StringVar(&c.OpenFGAURL, "openfga-url", c.OpenFGAURL, "OpenFGA HTTP API, for the orgs a user has a role in")
+	fs.StringSliceVar(&c.SkipStores, "skip-stores", c.SkipStores, "OpenFGA stores that do not belong to an org")
+	fs.StringVar(&c.IngressURL, "ingress-url", c.IngressURL, "where to send events")
+	fs.StringVar(&c.TokenFile, "token-file", c.TokenFile, "ServiceAccount token the ingress accepts")
+	fs.DurationVar(&c.Interval, "interval", c.Interval, "how often to read the audit log")
+	fs.DurationVar(&c.Overlap, "overlap", c.Overlap, "how far back each read starts again, for records that show up late; later ones are lost")
+	fs.DurationVar(&c.MaxWindow, "max-window", c.MaxWindow, "the most one read covers, when catching up after a pause")
+	fs.StringVar(&c.Namespace, "namespace", c.Namespace, "namespace of the state ConfigMap (default from POD_NAMESPACE)")
 }
 
 type IngressConfig struct {

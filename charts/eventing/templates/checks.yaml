@@ -34,9 +34,39 @@
 {{- if and .Values.httpRoute.enabled (not .Values.httpRoute.baseDomain) }}
 {{- fail "httpRoute.baseDomain must be set, or httpRoute.enabled false" }}
 {{- end }}
+{{- if and .Values.keycloak.readerSecret .Values.sci.readerSecret }}
+{{- fail "keycloak.readerSecret and sci.readerSecret are both set: names come from one identity provider" }}
+{{- end }}
+{{- if and .Values.sci.readerSecret (not .Values.sci.url) }}
+{{- fail "sci.url must be set with sci.readerSecret" }}
+{{- end }}
+{{- if and .Values.sci.url (not .Values.sci.readerSecret) }}
+{{- fail "sci.readerSecret must be set with sci.url, or sci.url to \"\"" }}
+{{- end }}
+{{- if and .Values.sci.auditLogSecret (not .Values.sci.readerSecret) }}
+{{- fail "sci.auditLogSecret needs sci.readerSecret: login events read the user from the tenant" }}
+{{- end }}
+{{- if and .Values.sci.readerSecret (eq .Values.userClaim "sub") (not (has .Values.sci.subjectAttribute (list "userId" "userUuid" "email"))) }}
+{{- fail "with userClaim sub, sci.subjectAttribute must be userId, userUuid or email" }}
+{{- end }}
+{{- if and .Values.sci.subjectAttribute (eq .Values.userClaim "email") }}
+{{- fail "sci.subjectAttribute is only for userClaim sub" }}
+{{- end }}
 {{- /* Otherwise the Keycloak adapter waits for the Secret forever. Not checked by helm template: lookup finds no namespace there. */}}
 {{- if and .Values.keycloak.readerSecret (lookup "v1" "Namespace" "" .Release.Namespace) }}
 {{- if not (lookup "v1" "Secret" .Release.Namespace .Values.keycloak.readerSecret) }}
 {{- fail (printf "Secret %s/%s (keycloak.readerSecret) is missing: create it with client_id and client_secret, or set keycloak.readerSecret to \"\"" .Release.Namespace .Values.keycloak.readerSecret) }}
+{{- end }}
+{{- end }}
+{{- if (lookup "v1" "Namespace" "" .Release.Namespace) }}
+{{- with .Values.sci.readerSecret }}
+{{- if not (lookup "v1" "Secret" $.Release.Namespace .) }}
+{{- fail (printf "Secret %s/%s (sci.readerSecret) is missing: create it with client_id and client_secret, or set sci.readerSecret to \"\"" $.Release.Namespace .) }}
+{{- end }}
+{{- end }}
+{{- with .Values.sci.auditLogSecret }}
+{{- if not (lookup "v1" "Secret" $.Release.Namespace .) }}
+{{- fail (printf "Secret %s/%s (sci.auditLogSecret) is missing: create it with key.json, or set sci.auditLogSecret to \"\"" $.Release.Namespace .) }}
+{{- end }}
 {{- end }}
 {{- end }}
