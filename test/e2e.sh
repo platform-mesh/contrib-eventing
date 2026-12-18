@@ -326,10 +326,11 @@ code=$(curl -sk -o /dev/null -w '%{http_code}' --resolve "$host:$PORT:$INGRESS_A
 
 log "Replies from a sink don't reach other subscribers"
 # A sink that answers every snapshot with a forged grant. Knative takes such an
-# answer as a reply and sends it to the broker, which must not accept it. The
-# sink doesn't get grants itself, so a reply that gets through can't loop.
-# Knative counts the blocked reply as a failed delivery: the sink got the event
-# once, and the event also goes to the dead letter sink.
+# answer as a reply and would send it to the broker, which must not accept it.
+# The sink doesn't get grants itself, so a reply that gets through can't loop.
+# The delivery guard passes only the sink's status back, so Knative never sees
+# the reply: the sink gets the event once, and nothing goes to the dead letter
+# sink.
 forged=forged-reply-$RANDOM
 kind_kubectl apply -f - >/dev/null <<YAML
 apiVersion: v1
@@ -384,11 +385,8 @@ sleep 20
 [[ $(sink_logs | grep -c "id: $forged" || true) == 0 ]] && pass "forged reply blocked" || fail "a forged reply reached event-display"
 got=$(kind_kubectl -n eventing-demo-sink exec reply-sink -- cat /tmp/got 2>/dev/null || true)
 [[ $(wc -l <<<"$got") == 1 && -n $got ]] && pass "the replying sink got the snapshot once" || fail "replying sink got: $got"
-# The blocked reply fails only when connecting times out, once per attempt.
-replied() { sink_logs | grep -c "knativeerrordest: http://broker-ingress.knative-eventing.svc.cluster.local/$NS/default" || true; }
-has_replied() { (($(replied) > replied_before)); }
-wait_for "the snapshot at the dead letter sink" 240 has_replied
-[[ $(replied) == $((replied_before + 1)) ]] && pass "the snapshot also went to the dead letter sink" ||
+replied() { sink_logs | grep -c "knativeerrordest: http://broker-ingress" || true; }
+[[ $(replied) == "$replied_before" ]] && pass "the guard dropped the reply, no dead letter" ||
   fail "dead letters for the reply: $(($(replied) - replied_before))"
 add_member --remove "$DEMO_USER" member
 admin delete subscription e2e-replies --timeout=60s >/dev/null
@@ -411,10 +409,12 @@ spec:
 YAML
 dead_ready() { [[ $(admin get subscription e2e-dead-letters -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}') == True ]]; }
 wait_for "dead letter Subscription ready" 60 dead_ready
-timeout=$(kind_kubectl -n "$NS" get triggers -o json | jq -r --arg u "$dead" '.items[] | select(.spec.subscriber.uri == $u) | .spec.delivery.timeout')
+timeout=$(kind_kubectl -n "$NS" get triggers -o json |
+  jq -r '.items[] | select(.metadata.annotations["eventing.platform-mesh.io/subscription"] == "e2e-dead-letters") | .spec.delivery.timeout')
 [[ $timeout == PT5S ]] && pass "timeout on the Trigger" || fail "Trigger timeout: $timeout"
 sleep 5
-# Knative marks dead letters with the destination that failed.
+# Knative marks dead letters with the destination that failed; the guard puts
+# the Subscription's sink there, not itself.
 dead_letters() { sink_logs | grep -c "knativeerrordest: $dead" || true; }
 before=$(dead_letters)
 add_member "$DEMO_USER" member
@@ -450,7 +450,8 @@ admin delete subscription e2e-not-allowed --timeout=60s >/dev/null
 
 log "The broker's channel retries, times out and redelivers as documented"
 # probe answers by path: /status/<code>, /delay/<seconds>, anything else 200.
-# It logs "got <path> <event id> <knativeerrordest or ->" for every request.
+# It logs "got <path> <event id> <knativeerrordest or -> <knativeerrordata or ->"
+# for every request, and answers a status with the body "probe says <status>".
 probe=http://probe.eventing-demo-sink.svc.cluster.local
 kind_kubectl apply -f - >/dev/null <<'YAML'
 apiVersion: v1
@@ -466,15 +467,17 @@ data:
         def do_POST(self):
             self.rfile.read(int(self.headers.get("content-length", 0)))
             with lock:
-                sys.stdout.write(f"got {self.path} {self.headers.get('ce-id')} {self.headers.get('ce-knativeerrordest', '-')}\n")
+                sys.stdout.write(f"got {self.path} {self.headers.get('ce-id')} {self.headers.get('ce-knativeerrordest', '-')} {self.headers.get('ce-knativeerrordata', '-')}\n")
                 sys.stdout.flush()
             kind, _, arg = self.path.strip("/").partition("/")
             if kind == "delay":
                 time.sleep(float(arg))
+            body = f"probe says {arg}".encode() if kind == "status" else b""
             try:
                 self.send_response(int(arg) if kind == "status" else 200)
-                self.send_header("content-length", "0")
+                self.send_header("content-length", str(len(body)))
                 self.end_headers()
+                self.wfile.write(body)
             except OSError:
                 pass
     ThreadingHTTPServer(("", 8080), H).serve_forever()
@@ -503,6 +506,8 @@ probe_logs() { kind_kubectl -n eventing-demo-sink logs probe; }
 tries() { probe_logs | grep -c "^got $1 $2 " || true; }
 # dest <path> <event id>: knativeerrordest of the event the probe got there.
 dest() { probe_logs | grep "^got $1 $2 " | tail -1 | cut -d' ' -f4; }
+# errdata <path> <event id>: knativeerrordata of the event the probe got there, decoded.
+errdata() { probe_logs | grep "^got $1 $2 " | tail -1 | cut -d' ' -f5 | base64 -d 2>/dev/null || true; }
 # within <seconds> <command...>: like wait_for, but reports instead of exiting.
 within() {
   local timeout=$1 start=$SECONDS
@@ -540,6 +545,9 @@ start=$SECONDS
 within 30 at_least 1 tries /dls/500 "$id" && [[ $(tries /status/500 "$id") == 3 && $(dest /dls/500 "$id") == "$probe/status/500" ]] &&
   pass "500: first try and 2 retries, then the dead letter sink" ||
   fail "500: $(tries /status/500 "$id") tries, $(tries /dls/500 "$id") dead letters from $(dest /dls/500 "$id")"
+[[ $(errdata /dls/500 "$id") == "probe says 500" ]] &&
+  pass "500: the dead letter carries the sink's answer" ||
+  fail "500: knativeerrordata is '$(errdata /dls/500 "$id")'"
 within 30 at_least 1 tries /dls/slow "$id" || true
 slow=$((SECONDS - start))
 # A timed-out request has no answer, so its dead letter has no knativeerror* attributes.
