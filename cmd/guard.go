@@ -40,6 +40,7 @@ func init() {
 
 func runGuard(_ *cobra.Command, _ []string) { // coverage-ignore
 	ctrl.SetLogger(log.ComponentLogger("controller-runtime").Logr())
+	guard.RegisterMetrics()
 	cfg := guardCfg
 	ctx, _, shutdown := pmcontext.StartContext(log, cfg, defaultCfg.ShutdownTimeout)
 	defer shutdown()
@@ -87,7 +88,7 @@ func runGuard(_ *cobra.Command, _ []string) { // coverage-ignore
 		}
 		kcpCfg.Host = strings.TrimSuffix(kcpCfg.Host, "/")
 		rules.Config = kcpCfg
-		// Start keeps the guard unready while it doesn't watch every
+		// Start keeps the guard unready until it has loaded every
 		// shard; it fails only if it can't make a client at all.
 		if err := rules.Start(ctx); err != nil {
 			log.Fatal().Err(err).Msg("unable to watch Subscriptions")

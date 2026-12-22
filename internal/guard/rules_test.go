@@ -210,7 +210,7 @@ func sub(cluster, name string) *v1alpha1.Subscription {
 // Ready only with at least one shard, every shard watched and loaded.
 func TestRulesSynced(t *testing.T) {
 	f := newFakeKCP()
-	r, _ := newTestRules(f)
+	r, c := newTestRules(f)
 	assert.False(t, r.HasSynced(), "nothing read")
 
 	require.ErrorIs(t, r.syncShards(context.Background()), errNoShards)
@@ -226,7 +226,14 @@ func TestRulesSynced(t *testing.T) {
 
 	f.urls = nil
 	require.ErrorIs(t, r.syncShards(context.Background()), errNoShards)
+	assert.True(t, r.HasSynced(), "the shards keep their rules for the grace period")
+	c.add(2 * time.Minute)
+	require.ErrorIs(t, r.syncShards(context.Background()), errNoShards)
 	assert.False(t, r.HasSynced(), "the slice lost every shard")
+
+	f.urls = []string{"https://shard-1"}
+	require.NoError(t, r.syncShards(context.Background()))
+	assert.False(t, r.HasSynced(), "having loaded once doesn't count for new watches")
 }
 
 // A read of the slice that hangs is given up on, and changes nothing.
@@ -303,32 +310,49 @@ func TestRulesLateStart(t *testing.T) {
 	assert.False(t, r.HasSynced())
 }
 
-// A shard that refuses, throttles or hangs after its first sync fails the
-// checks, and the guard is unready after the grace period; it is ready again
-// once the shard answers.
+// A shard that refuses, throttles or hangs, as while kcp restarts: the guard
+// keeps its rules and stays ready however long it takes, but after three
+// missed checks it is unsure of its rules, also of those from other shards: a
+// workspace may have moved to the one that doesn't answer.
 func TestRulesShardStopsAnswering(t *testing.T) {
 	f := newFakeKCP("https://shard-1", "https://shard-2")
 	r, c := syncedRules(t, f)
 	s := f.shard(t, "https://shard-1")
+	s.h.OnAdd(sub("c1", "a"), true)
+	f.shard(t, "https://shard-2").h.OnAdd(sub("c2", "b"), true)
+	round := func() {
+		tick(r, c)
+		require.NoError(t, r.syncShards(context.Background()))
+	}
 
 	s.fail(errors.New("connection refused"))
-	r.checkShards(context.Background())
-	c.add(time.Minute)
-	r.checkShards(context.Background())
-	assert.True(t, r.HasSynced(), "within the grace")
+	round()
+	round()
+	assert.False(t, get(t, r, "c1", "a").Unsure, "two missed checks")
+	round()
+	assert.True(t, get(t, r, "c1", "a").Unsure, "three missed checks")
+	assert.True(t, get(t, r, "c2", "b").Unsure, "it may have moved")
 
 	s.checkErr.Store(nil)
 	s.hangCheck.Store(true)
 	start := time.Now()
-	c.add(time.Minute)
-	r.checkShards(context.Background())
+	c.add(24 * time.Hour)
+	round()
 	assert.Less(t, time.Since(start), 2*time.Second, "a hanging shard is given up on")
-	assert.False(t, r.HasSynced(), "no answer for the grace period")
+	assert.True(t, r.HasSynced(), "a day without kcp doesn't stop delivery")
+	assert.True(t, get(t, r, "c1", "a").Unsure)
 
 	s.hangCheck.Store(false)
-	r.checkShards(context.Background())
-	require.NoError(t, r.syncShards(context.Background()))
-	assert.True(t, r.HasSynced())
+	round()
+	assert.False(t, get(t, r, "c1", "a").Unsure, "it answers again")
+}
+
+// get returns the rule of a Subscription, which must have one.
+func get(t *testing.T, r *Rules, cluster, name string) Rule {
+	t.Helper()
+	rule, ok := r.Get(delivery.Name(cluster, name))
+	require.True(t, ok, "no rule for %s/%s", cluster, name)
+	return rule
 }
 
 func subAt(cluster, name, rv string, orgs ...string) *v1alpha1.Subscription {
@@ -342,46 +366,307 @@ func subAt(cluster, name, rv string, orgs ...string) *v1alpha1.Subscription {
 
 // A watch that is stuck while its shard still answers: the shard narrowed a
 // Subscription's orgs, the watch never delivered it. The second check that
-// finds the same difference stops the watch, so the old wider rule is gone
-// and the guard is unready; the new watch loads the narrowed rule.
+// finds the same difference marks the watch. Its rules stay, Unsure, until
+// another watch has loaded; nothing else stops meanwhile.
 func TestRulesWatchStuck(t *testing.T) {
 	f := newFakeKCP("https://shard-1", "https://shard-2")
 	r, c := syncedRules(t, f)
 	s := f.shard(t, "https://shard-1")
-	name := delivery.Name("c1", "a")
 	s.h.OnAdd(subAt("c1", "a", "1", "acme", "globex"), true)
+	s.h.OnAdd(subAt("c1", "same", "1"), true)
 	f.shard(t, "https://shard-2").h.OnAdd(subAt("c2", "b", "7"), true)
 	before := testutil.ToFloat64(watchRestarts)
 
 	tick(r, c)
 	tick(r, c)
+	require.NoError(t, r.replaceStuck(context.Background()))
+	require.NoError(t, r.syncShards(context.Background()))
 	assert.Equal(t, 1, f.startsOf("https://shard-1"), "watch and list agree")
 
 	s.onServer(subAt("c1", "a", "2", "acme"), false)
 	tick(r, c)
-	rule, ok := r.Get(name)
-	require.True(t, ok, "one difference may be a watch a moment behind")
-	assert.True(t, rule.Orgs["globex"])
+	assert.False(t, get(t, r, "c1", "a").Unsure, "one difference may be a watch a moment behind")
 
 	tick(r, c)
-	_, ok = r.Get(name)
-	assert.False(t, ok, "the stuck watch's rule is gone")
-	assert.False(t, r.HasSynced())
-	assert.Error(t, s.ctx.Err(), "the stuck watch is stopped")
-	assert.Equal(t, before+1, testutil.ToFloat64(watchRestarts))
-	_, ok = r.Get(delivery.Name("c2", "b"))
-	assert.True(t, ok, "the other shard keeps its rules")
-
 	require.NoError(t, r.syncShards(context.Background()))
+	assert.True(t, get(t, r, "c1", "a").Unsure)
+	assert.True(t, get(t, r, "c2", "b").Unsure, "it may have moved")
+	assert.Equal(t, before+1, testutil.ToFloat64(watchRestarts))
+	r.countNotLoaded()
+	assert.InDelta(t, 1, testutil.ToFloat64(shardsNotLoaded), 0)
+
+	// The new watch starts, but takes longer to load than one round waits.
+	require.Error(t, r.replaceStuck(context.Background()))
+	require.Error(t, r.replaceStuck(context.Background()))
+	assert.Equal(t, 2, f.startsOf("https://shard-1"), "one new watch, not one per round")
 	again := f.shard(t, "https://shard-1")
 	require.NotSame(t, s, again)
-	assert.Equal(t, 2, f.startsOf("https://shard-1"))
 	again.h.OnAdd(subAt("c1", "a", "2", "acme"), true)
-	again.synced.Store(true)
 	assert.True(t, r.HasSynced())
-	rule, ok = r.Get(name)
-	require.True(t, ok)
+	assert.NoError(t, s.ctx.Err(), "the stuck watch stays until the new one has loaded")
+	rule := get(t, r, "c1", "a")
+	assert.Equal(t, map[string]bool{"acme": true}, rule.Orgs, "only what both watches allow")
+	assert.Empty(t, rule.Fingerprint, "two versions match no Trigger")
+	assert.True(t, get(t, r, "c1", "same").Unsure)
+	tick(r, c)
+	assert.Equal(t, before+1, testutil.ToFloat64(watchRestarts), "counted once")
+
+	again.h.OnAdd(subAt("c1", "same", "1"), true)
+	again.synced.Store(true)
+	require.NoError(t, r.replaceStuck(context.Background()))
+	assert.Error(t, s.ctx.Err(), "the stuck watch is stopped")
+	rule = get(t, r, "c1", "a")
+	assert.False(t, rule.Unsure)
 	assert.Equal(t, map[string]bool{"acme": true}, rule.Orgs)
+	assert.NotEmpty(t, rule.Fingerprint)
+	assert.False(t, get(t, r, "c1", "same").Unsure)
+	r.countNotLoaded()
+	assert.InDelta(t, 0, testutil.ToFloat64(shardsNotLoaded), 0)
+
+	s.h.OnUpdate(nil, subAt("c1", "a", "1", "acme", "globex"))
+	assert.Equal(t, map[string]bool{"acme": true}, get(t, r, "c1", "a").Orgs, "a late event of the old watch changes nothing")
+}
+
+// kcp goes away while a watch is stuck: the new one doesn't start, the
+// endpoint slice can't be read, and the old rules stay, Unsure. Once kcp is
+// back, the watch is replaced.
+func TestRulesWatchStuckAndDown(t *testing.T) {
+	f := newFakeKCP("https://shard-1")
+	r, c := syncedRules(t, f)
+	s := f.shard(t, "https://shard-1")
+	stick(t, r, c, s)
+	f.mu.Lock()
+	f.failStart["https://shard-1"], f.sliceErr = true, errors.New("connection refused")
+	f.mu.Unlock()
+	for range 3 {
+		require.Error(t, r.replaceStuck(context.Background()))
+		require.Error(t, r.syncShards(context.Background()))
+	}
+	assert.True(t, r.HasSynced())
+	assert.True(t, get(t, r, "c1", "stuck").Unsure)
+	assert.NoError(t, s.ctx.Err())
+
+	f.mu.Lock()
+	f.failStart["https://shard-1"], f.sliceErr = false, nil
+	f.mu.Unlock()
+	require.Error(t, r.replaceStuck(context.Background()), "still loading")
+	n := f.shard(t, "https://shard-1")
+	n.synced.Store(true)
+	require.NoError(t, r.replaceStuck(context.Background()))
+	require.NoError(t, r.syncShards(context.Background()))
+	_, ok := r.Get(delivery.Name("c1", "stuck"))
+	assert.False(t, ok, "the new watch has no such Subscription")
+	n.h.OnAdd(subAt("c1", "new", "1"), false)
+	assert.False(t, get(t, r, "c1", "new").Unsure)
+}
+
+// stick makes s's watch stuck, on the Subscription c1/stuck.
+func stick(t *testing.T, r *Rules, c *clock, s *fakeShard) {
+	t.Helper()
+	s.h.OnAdd(subAt("c1", "stuck", "1"), true)
+	s.onServer(subAt("c1", "stuck", "2"), false)
+	before := testutil.ToFloat64(watchRestarts)
+	tick(r, c)
+	tick(r, c)
+	require.Equal(t, before+1, testutil.ToFloat64(watchRestarts))
+}
+
+// A shard gone from the slice takes a watch that would replace a stuck one
+// along.
+func TestRulesShardGoneWhileReplacing(t *testing.T) {
+	f := newFakeKCP("https://shard-1", "https://shard-2")
+	r, c := syncedRules(t, f)
+	s := f.shard(t, "https://shard-1")
+	stick(t, r, c, s)
+	require.Error(t, r.replaceStuck(context.Background()))
+	n := f.shard(t, "https://shard-1")
+	n.h.OnAdd(subAt("c1", "stuck", "2"), true)
+
+	f.urls = []string{"https://shard-2"}
+	require.NoError(t, r.syncShards(context.Background()))
+	c.add(2 * time.Minute)
+	require.NoError(t, r.syncShards(context.Background()))
+	assert.Error(t, s.ctx.Err())
+	assert.Error(t, n.ctx.Err())
+	_, ok := r.Get(delivery.Name("c1", "stuck"))
+	assert.False(t, ok)
+	n.synced.Store(true)
+	assert.False(t, r.promote("https://shard-1"))
+}
+
+// A Subscription that was going away on a stuck watch, while another shard
+// still has a stale copy: what the new watch says counts from then on.
+func TestRulesGoingAwayWhileReplacing(t *testing.T) {
+	for _, madeAgain := range []bool{true, false} {
+		f := newFakeKCP("https://shard-1", "https://shard-2")
+		r, c := syncedRules(t, f)
+		s := f.shard(t, "https://shard-1")
+		f.shard(t, "https://shard-2").h.OnAdd(subAt("c1", "a", "1"), true)
+		going := subAt("c1", "a", "2")
+		now := metav1.Now()
+		going.DeletionTimestamp = &now
+		s.h.OnUpdate(nil, going)
+		stick(t, r, c, s)
+		require.Error(t, r.replaceStuck(context.Background()))
+		n := f.shard(t, "https://shard-1")
+		if madeAgain {
+			n.h.OnAdd(subAt("c1", "a", "3"), true)
+		}
+		n.synced.Store(true)
+		require.NoError(t, r.replaceStuck(context.Background()))
+		_, ok := r.Get(delivery.Name("c1", "a"))
+		assert.Equal(t, madeAgain, ok)
+		n.h.OnAdd(subAt("c1", "a", "4"), false)
+		_, ok = r.Get(delivery.Name("c1", "a"))
+		assert.True(t, ok, "made again")
+	}
+}
+
+// A new shard that is still loading, or doesn't start, stops only the
+// Subscriptions the guard doesn't know. A Subscription may have moved there,
+// so the others are Unsure until its watch runs.
+func TestRulesNewShard(t *testing.T) {
+	f := newFakeKCP("https://shard-1")
+	r, _ := syncedRules(t, f)
+	f.shard(t, "https://shard-1").h.OnAdd(sub("c1", "a"), true)
+	f.urls = []string{"https://shard-1", "https://shard-2"}
+	f.failStart["https://shard-2"] = true
+	require.Error(t, r.syncShards(context.Background()))
+	assert.True(t, r.HasSynced())
+	assert.True(t, get(t, r, "c1", "a").Unsure)
+	r.countNotLoaded()
+	assert.InDelta(t, 1, testutil.ToFloat64(shardsNotLoaded), 0)
+
+	f.failStart["https://shard-2"] = false
+	require.NoError(t, r.syncShards(context.Background()))
+	assert.True(t, r.HasSynced())
+	assert.True(t, get(t, r, "c1", "a").Unsure, "it is still loading, and may have a newer copy")
+	_, ok := r.Get(delivery.Name("c2", "b"))
+	assert.False(t, ok)
+	f.shard(t, "https://shard-2").synced.Store(true)
+	assert.False(t, get(t, r, "c1", "a").Unsure)
+}
+
+// A watch that doesn't load, first or as a replacement, is started again every
+// two minutes, never more than one next to it, and the first that loads counts.
+func TestRulesWatchNeverLoads(t *testing.T) {
+	f := newFakeKCP("https://shard-1")
+	r, c := newTestRules(f)
+	require.NoError(t, r.syncShards(context.Background()))
+	first := f.shard(t, "https://shard-1")
+	for range 11 {
+		tick(r, c)
+		require.NoError(t, r.replaceStuck(context.Background()))
+	}
+	assert.Equal(t, 1, f.startsOf("https://shard-1"), "it has two minutes")
+	tick(r, c)
+	require.Error(t, r.replaceStuck(context.Background()))
+	second := f.shard(t, "https://shard-1")
+	assert.Equal(t, 2, f.startsOf("https://shard-1"))
+	for range 12 {
+		tick(r, c)
+		require.Error(t, r.replaceStuck(context.Background()))
+	}
+	assert.Equal(t, 3, f.startsOf("https://shard-1"))
+	assert.Error(t, second.ctx.Err(), "the replacement that didn't load is stopped")
+	assert.NoError(t, first.ctx.Err())
+	r.countNotLoaded()
+	assert.InDelta(t, 0, testutil.ToFloat64(synced), 0)
+
+	f.shard(t, "https://shard-1").synced.Store(true)
+	require.NoError(t, r.replaceStuck(context.Background()))
+	require.NoError(t, r.syncShards(context.Background()))
+	assert.True(t, r.HasSynced())
+	assert.Error(t, first.ctx.Err())
+	r.countNotLoaded()
+	assert.InDelta(t, 1, testutil.ToFloat64(synced), 0)
+}
+
+// A watch that loads after its two minutes is kept, and the one started to
+// replace it is stopped: a shard that always takes that long isn't listed anew
+// forever.
+func TestRulesWatchLoadsLate(t *testing.T) {
+	f := newFakeKCP("https://shard-1")
+	r, c := newTestRules(f)
+	require.NoError(t, r.syncShards(context.Background()))
+	first := f.shard(t, "https://shard-1")
+	for range 12 {
+		tick(r, c)
+	}
+	require.Error(t, r.replaceStuck(context.Background()))
+	second := f.shard(t, "https://shard-1")
+	require.NotSame(t, first, second)
+
+	first.h.OnAdd(subAt("c1", "a", "1"), true)
+	first.synced.Store(true)
+	for range 30 {
+		tick(r, c)
+		require.NoError(t, r.replaceStuck(context.Background()))
+		require.NoError(t, r.syncShards(context.Background()))
+	}
+	assert.True(t, r.HasSynced())
+	assert.False(t, get(t, r, "c1", "a").Unsure)
+	assert.Equal(t, 2, f.startsOf("https://shard-1"))
+	assert.NoError(t, first.ctx.Err())
+	assert.Error(t, second.ctx.Err())
+}
+
+// A shard that reported a Subscription going away leaves the slice and comes
+// back with the Subscription made again: it gets events again. Meanwhile the
+// other shard's stale copy lets nothing through.
+func TestRulesGoingAwayShardReturns(t *testing.T) {
+	f := newFakeKCP("https://shard-1", "https://shard-2")
+	r, c := syncedRules(t, f)
+	f.shard(t, "https://shard-2").h.OnAdd(subAt("c1", "a", "1"), true)
+	going := subAt("c1", "a", "2")
+	now := metav1.Now()
+	going.DeletionTimestamp = &now
+	f.shard(t, "https://shard-1").h.OnUpdate(nil, going)
+	f.urls = []string{"https://shard-2"}
+	require.NoError(t, r.syncShards(context.Background()))
+	c.add(2 * time.Minute)
+	require.NoError(t, r.syncShards(context.Background()))
+	_, ok := r.Get(delivery.Name("c1", "a"))
+	assert.False(t, ok, "the shard is gone, its word still counts")
+
+	f.urls = []string{"https://shard-1", "https://shard-2"}
+	require.NoError(t, r.syncShards(context.Background()))
+	f.shard(t, "https://shard-1").h.OnAdd(subAt("c1", "a", "3"), true)
+	_, ok = r.Get(delivery.Name("c1", "a"))
+	assert.True(t, ok)
+}
+
+// While a stuck watch is replaced, its late events can't undo what the new one
+// said, nor block what the new one has.
+func TestRulesLateEventsWhileReplacing(t *testing.T) {
+	f := newFakeKCP("https://shard-1", "https://shard-2")
+	r, c := syncedRules(t, f)
+	s := f.shard(t, "https://shard-1")
+	old := s.h.(server).watch
+	f.shard(t, "https://shard-2").h.OnAdd(subAt("c1", "a", "1"), true)
+	f.shard(t, "https://shard-2").h.OnAdd(subAt("c1", "b", "1"), true)
+	stick(t, r, c, s)
+	require.Error(t, r.replaceStuck(context.Background()))
+	n := f.shard(t, "https://shard-1")
+	now := metav1.Now()
+
+	going := subAt("c1", "a", "3")
+	going.DeletionTimestamp = &now
+	n.h.OnUpdate(nil, going)
+	old.OnUpdate(nil, subAt("c1", "a", "2"))
+	_, ok := r.Get(delivery.Name("c1", "a"))
+	assert.False(t, ok, "the stuck watch still has it")
+
+	goingB := subAt("c1", "b", "2")
+	goingB.DeletionTimestamp = &now
+	n.h.OnAdd(subAt("c1", "b", "3"), true)
+	old.OnUpdate(nil, goingB)
+	n.synced.Store(true)
+	require.NoError(t, r.replaceStuck(context.Background()))
+	_, ok = r.Get(delivery.Name("c1", "a"))
+	assert.False(t, ok)
+	_, ok = r.Get(delivery.Name("c1", "b"))
+	assert.True(t, ok, "made again, which only the new watch saw")
 }
 
 // What isn't a stuck watch: a watch that catches up by the next check, a
@@ -406,16 +691,18 @@ func TestRulesWatchNotStuck(t *testing.T) {
 	tick(r, c)
 	assert.Equal(t, 1, f.startsOf("https://shard-1"), "it changed between the checks")
 	tick(r, c)
-	_, ok := r.Get(delivery.Name("c1", "a"))
-	assert.False(t, ok, "unchanged for a check, still missed: stuck")
-	require.NoError(t, r.syncShards(context.Background()))
+	assert.True(t, get(t, r, "c1", "a").Unsure, "unchanged for a check, still missed: stuck")
 
+	f = newFakeKCP("https://shard-1")
+	r, c = newTestRules(f)
+	require.NoError(t, r.syncShards(context.Background()))
 	loading := f.shard(t, "https://shard-1")
 	loading.onServer(subAt("c1", "x", "9"), false)
+	before := testutil.ToFloat64(watchRestarts)
 	for range 3 {
 		tick(r, c)
 	}
-	assert.Equal(t, 2, f.startsOf("https://shard-1"), "a watch still loading isn't compared")
+	assert.Equal(t, before, testutil.ToFloat64(watchRestarts), "a watch still loading isn't compared")
 	assert.Equal(t, int32(3), loading.lists.Load(), "but the shard is asked")
 }
 
@@ -427,21 +714,23 @@ func TestRulesWatchMissedDelete(t *testing.T) {
 	s.h.OnAdd(subAt("c1", "a", "1"), true)
 	s.onServer(subAt("c1", "a", "1"), true)
 	tick(r, c)
-	_, ok := r.Get(delivery.Name("c1", "a"))
-	assert.True(t, ok)
+	assert.False(t, get(t, r, "c1", "a").Unsure)
 	tick(r, c)
-	_, ok = r.Get(delivery.Name("c1", "a"))
-	assert.False(t, ok, "deleted on the shard, so the watch is stuck")
+	assert.True(t, get(t, r, "c1", "a").Unsure, "deleted on the shard, so the watch is stuck")
 
-	require.NoError(t, r.syncShards(context.Background()))
+	require.Error(t, r.replaceStuck(context.Background()), "still loading")
 	s = f.shard(t, "https://shard-1")
 	s.synced.Store(true)
+	require.NoError(t, r.replaceStuck(context.Background()))
+	_, ok := r.Get(delivery.Name("c1", "a"))
+	assert.False(t, ok, "gone with the stuck watch")
 	going := subAt("c1", "b", "5")
 	now := metav1.Now()
 	going.DeletionTimestamp = &now
 	s.h.OnUpdate(nil, going)
 	for range 3 {
 		tick(r, c)
+		require.NoError(t, r.replaceStuck(context.Background()))
 	}
 	assert.Equal(t, 2, f.startsOf("https://shard-1"), "going away is in both the list and the watch")
 }
@@ -459,12 +748,10 @@ func TestRulesWatchChecksTooSoon(t *testing.T) {
 		c.add(time.Second)
 		r.checkShards(context.Background())
 	}
-	_, ok := r.Get(delivery.Name("c1", "a"))
-	assert.True(t, ok, "4 s later is too soon")
+	assert.False(t, get(t, r, "c1", "a").Unsure, "4 s later is too soon")
 	c.add(time.Second)
 	r.checkShards(context.Background())
-	_, ok = r.Get(delivery.Name("c1", "a"))
-	assert.False(t, ok, "5 s after the first difference, still behind")
+	assert.True(t, get(t, r, "c1", "a").Unsure, "5 s after the first difference, still behind")
 }
 
 // A watch that keeps delivering is slow, not stuck: restarting it would only
@@ -480,14 +767,15 @@ func TestRulesWatchSlowNotStuck(t *testing.T) {
 	for i := range 5 {
 		tick(r, c)
 		s.h.OnAdd(subAt("c1", fmt.Sprint("other", i), "1"), false)
+		require.NoError(t, r.syncShards(context.Background()))
 	}
-	assert.Equal(t, 1, f.startsOf("https://shard-1"), "it keeps delivering")
+	assert.False(t, get(t, r, "c1", "a").Unsure, "it keeps delivering")
 
 	tick(r, c)
 	watch.OnUpdate(nil, subAt("c1", "a", "1")) // resync
 	tick(r, c)
-	_, ok := r.Get(delivery.Name("c1", "a"))
-	assert.False(t, ok, "only a resync since the last list: stuck")
+	require.NoError(t, r.syncShards(context.Background()))
+	assert.True(t, get(t, r, "c1", "a").Unsure, "only a resync since the last list: stuck")
 }
 
 // tick lets one check interval pass and checks the shards.
@@ -557,6 +845,7 @@ func TestRulesShardGone(t *testing.T) {
 	require.NoError(t, r.syncShards(context.Background()))
 	_, ok := r.Get(name)
 	assert.True(t, ok, "missing once is not gone")
+	assert.True(t, get(t, r, "c1", "a").Unsure, "its workspaces may be elsewhere now")
 
 	c.add(2 * time.Minute)
 	r.checkShards(context.Background())
@@ -646,23 +935,25 @@ func TestRulesDeletedWhileMoving(t *testing.T) {
 	assert.True(t, ok)
 }
 
-// A slice that can't be read for the grace period makes the guard unready:
-// it wouldn't see shards come and go.
+// A slice that can't be read leaves the guard ready, but after three missed
+// reads unsure: it wouldn't see shards come and go.
 func TestRulesSliceUnreadable(t *testing.T) {
 	f := newFakeKCP("https://shard-1")
 	r, c := syncedRules(t, f)
+	f.shard(t, "https://shard-1").h.OnAdd(sub("c1", "a"), true)
 	f.sliceErr = errors.New("forbidden")
-	c.add(time.Minute)
-	r.checkShards(context.Background())
-	require.Error(t, r.syncShards(context.Background()))
-	assert.True(t, r.HasSynced(), "within the grace")
-	c.add(time.Minute)
-	r.checkShards(context.Background())
-	require.Error(t, r.syncShards(context.Background()))
-	assert.False(t, r.HasSynced())
-	f.sliceErr = nil
-	require.NoError(t, r.syncShards(context.Background()))
+	for i := range 3 {
+		assert.False(t, get(t, r, "c1", "a").Unsure, i)
+		tick(r, c)
+		require.Error(t, r.syncShards(context.Background()))
+	}
+	assert.True(t, get(t, r, "c1", "a").Unsure)
+	c.add(time.Hour)
 	assert.True(t, r.HasSynced())
+	f.sliceErr = nil
+	tick(r, c)
+	require.NoError(t, r.syncShards(context.Background()))
+	assert.False(t, get(t, r, "c1", "a").Unsure)
 }
 
 // Two copies that send to different places give no rule at all: the guard
@@ -718,6 +1009,8 @@ func TestRulesLoad(t *testing.T) {
 	r, _ := syncedRules(t, f)
 	s := f.shard(t, "https://shard-1")
 	var wg sync.WaitGroup
+	// A watch that replaces it halfway has the same Subscriptions.
+	replaced := make(chan struct{})
 	for i := range 500 {
 		wg.Add(2)
 		go func() { defer wg.Done(); s.h.OnAdd(sub("c1", fmt.Sprint("s", i)), true) }()
@@ -731,7 +1024,23 @@ func TestRulesLoad(t *testing.T) {
 			}
 		}()
 	}
+	go func() {
+		defer close(replaced)
+		r.mu.Lock()
+		r.shards["https://shard-1"].stuck = true
+		r.mu.Unlock()
+		_ = r.replaceStuck(context.Background())
+		n := f.shard(t, "https://shard-1")
+		for i := range 500 {
+			n.h.OnAdd(sub("c1", fmt.Sprint("s", i)), true)
+		}
+		n.synced.Store(true)
+		for r.replaceStuck(context.Background()) != nil {
+			time.Sleep(time.Millisecond)
+		}
+	}()
 	wg.Wait()
+	<-replaced
 	for i := range 500 {
 		_, ok := r.Get(delivery.Name("c1", fmt.Sprint("s", i)))
 		require.True(t, ok, i)

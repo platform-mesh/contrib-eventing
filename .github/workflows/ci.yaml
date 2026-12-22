@@ -72,6 +72,7 @@ jobs:
           for secret in contrib-eventing-keycloak-reader ""; do
             helm template eventing charts/eventing -n platform-mesh-system \
               -f charts/eventing/ci/test-values.yaml --set keycloak.readerSecret="$secret" \
+              --set alerts.enabled=true --set alerts.labels.release=prometheus \
               -a eventing.knative.dev/v1/Broker \
               -a eventing.knative.dev/v1/Trigger \
               -a messaging.knative.dev/v1alpha1/NatsJetStreamChannel >/dev/null

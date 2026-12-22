@@ -1,0 +1,51 @@
+{{- if .Values.alerts.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "eventing.name" (dict "ctx" . "component" "guard") }}
+  labels:
+    {{- include "eventing.labels" (dict "ctx" . "component" "guard") | nindent 4 }}
+    {{- with .Values.alerts.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: eventing-guard
+      rules:
+        - alert: EventingGuardOutOfContact
+          expr: >-
+            time() - eventing_guard_shard_last_answer_timestamp_seconds > 300
+            or time() - eventing_guard_endpoint_slice_last_read_timestamp_seconds > 300
+          labels: {severity: warning}
+          annotations:
+            summary: The delivery guard has had no answer from kcp for 5 minutes.
+            description: >-
+              It keeps delivering by the Subscriptions it has, except where the
+              controller has seen a newer version. If kcp itself is up, the
+              guard or its credential is cut off: check its log and the
+              Secret with its kubeconfig. If a sink must stop getting events
+              now, take its host off the sink allowlist.
+        - alert: EventingGuardNotSynced
+          expr: eventing_guard_synced == 0
+          for: 5m
+          labels: {severity: critical}
+          annotations:
+            summary: The delivery guard has no Subscriptions and delivers nothing.
+            description: >-
+              It started while it couldn't reach kcp, or the endpoint slice
+              names no shard. Every event gets 503 and is lost once Knative's
+              retries are used up.
+        - alert: EventingGuardShardNotLoaded
+          expr: eventing_guard_shards_not_loaded > 0
+          for: 5m
+          labels: {severity: warning}
+          annotations:
+            summary: The delivery guard can't load the Subscriptions of a kcp shard.
+            description: Events for Subscriptions it doesn't know are lost once Knative's retries are used up.
+        - alert: EventingGuardOutdatedRule
+          expr: increase(eventing_guard_outdated_rule_total[5m]) > 0
+          labels: {severity: critical}
+          annotations:
+            summary: The delivery guard holds back events, as its rule for them may be outdated.
+            description: It is out of contact with kcp and has another version of the Subscription than the Trigger, usually because the Subscription changed. These events are lost once Knative's retries are used up.
+{{- end }}

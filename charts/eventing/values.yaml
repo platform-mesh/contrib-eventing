@@ -121,6 +121,16 @@ nats:
 providers:
   deniedNamespaces: []
 
+# A PrometheusRule with alerts for the delivery guard: out of contact with kcp,
+# Subscriptions it couldn't load, and events held back by a rule that may be
+# outdated. While kcp doesn't answer, the guard keeps delivering by the rules it
+# has, so without an alert nobody notices. Needs the Prometheus operator, and
+# Prometheus has to scrape the guard's port 9090. labels are put on the
+# PrometheusRule, for a Prometheus that selects rules by label.
+alerts:
+  enabled: false
+  labels: {}
+
 # helm test checks that the broker and NATS are closed to other pods.
 tests:
   image: busybox:1.36

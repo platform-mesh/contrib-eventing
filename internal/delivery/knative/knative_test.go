@@ -105,9 +105,9 @@ func TestEnsureDeliversToTheGuard(t *testing.T) {
 	tr.SetGroupVersionKind(triggerGVK)
 	require.NoError(t, b.Client.Get(ctx, ctrlruntimeclient.ObjectKey{Namespace: "contrib-eventing", Name: "sub-1"}, tr))
 	uri, _, _ := unstructured.NestedString(tr.Object, "spec", "subscriber", "uri")
-	assert.Equal(t, "http://guard.example/s/sub-1", uri)
+	assert.Equal(t, "http://guard.example/s/sub-1/"+delivery.Fingerprint(sub), uri)
 	dead, _, _ := unstructured.NestedString(tr.Object, "spec", "delivery", "deadLetterSink", "uri")
-	assert.Equal(t, "http://guard.example/d/sub-1", dead)
+	assert.Equal(t, "http://guard.example/d/sub-1", dead, "it must not change with the Subscription: Knative would make the channel subscription anew")
 }
 
 func TestEnsureRejected(t *testing.T) {

@@ -162,10 +162,10 @@ Done, except for:
 - Item 3's alert. The guard counts every drop
   (`eventing_guard_dropped_total{reason}`), events signed with a key it
   doesn't have (`eventing_guard_unknown_key_total`) and broken key files
-  (`eventing_guard_signing_key_errors_total`) and watches it started again
-  because they fell behind (`eventing_guard_watch_restarts_total`), and its
-  readiness shows a shard it can't watch, but the chart ships no alert rule
-  yet.
+  (`eventing_guard_signing_key_errors_total`), but the chart ships no alert
+  rule for those yet. It does for a guard that lost contact with kcp
+  (`alerts.enabled`, see
+  [security](security.md#when-the-guard-loses-kcp)).
 
 The guard reads the Subscriptions with its own read-only kcp identity. The
 allowlist takes entries for some orgs (`orgSinkHosts`).

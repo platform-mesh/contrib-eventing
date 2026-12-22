@@ -217,6 +217,7 @@ If eventing is not installed, Platform Mesh works exactly as before.
 
 These are open work:
 
+- **A new API server address stops delivery until the next `helm upgrade`.** The chart writes the API server's address into the NetworkPolicies of Knative's broker filter and channel dispatcher when it is installed. If the address changes, the broker filter can't start again. `helm upgrade` writes the new one; `knative.filterEgress.extra` can allow a wider range up front.
 - **Keycloak access is set up by hand.** Platform Mesh doesn't create the reader client or switch on the event store, so logins and names need both per org realm, and an org created later needs them too. Locally `hack/steps/45-keycloak-reader.sh` does it as the Keycloak admin for the org realms that exist at install time. It records what it changed in the ConfigMap `eventing-keycloak-reader-stopgap`, and `hack/uninstall.sh` reverts exactly that, deleting the reader client only if the step created it.
 - **Logins can be lost.** The event store keeps events for seven days (configurable at install). If the Keycloak adapter is down for longer, the logins in between are never published. Without Keycloak access, there are no login events and no names.
 

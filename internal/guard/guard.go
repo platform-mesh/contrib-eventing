@@ -15,7 +15,10 @@ SPDX-License-Identifier: Apache-2.0
 // allowlist for the event's org. What fails is dropped: answered with 202, so
 // Knative doesn't retry it, counted and logged. A signature with a key the
 // guard doesn't have yet gets 503 instead: during a key rotation the ingress
-// may sign with the new key before the guard has read it. What passes goes to
+// may sign with the new key before the guard has read it. So does an event for a
+// Subscription whose rule may be outdated: while the guard is out of contact
+// with kcp, it delivers only if the fingerprint in the Trigger's URL matches the
+// rule it has. A dead letter counts as the last delivery to the sink did. What passes goes to
 // the sink without the signature. The sink's status goes back to Knative, and
 // for a failure the start of its body too, so retries and the dead letter sink
 // work as without the guard.
@@ -29,6 +32,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -92,14 +96,43 @@ var (
 		Name: "eventing_guard_signing_key_errors_total",
 		Help: "Reads of the signing keys that found a file that isn't a valid key, or no valid key at all. The guard keeps the valid keys.",
 	})
+	outdatedRules = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "eventing_guard_outdated_rule_total",
+		Help: "Events answered with 503 because the guard is out of contact with kcp and the Trigger carries another version of the Subscription than the guard has. Knative retries them, then they are lost.",
+	})
+	unknownSubscriptions = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "eventing_guard_unknown_subscription_total",
+		Help: "Events answered with 503 because the guard has no rule for the Subscription: it is new, going away, on a shard that isn't loaded, or two shards disagree on its sink.",
+	})
+	synced = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "eventing_guard_synced",
+		Help: "1 once the guard has loaded the Subscriptions. While it is 0, every event gets 503.",
+	})
+	shardAnswered = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "eventing_guard_shard_last_answer_timestamp_seconds",
+		Help: "When a kcp shard last answered the guard. While it is old, the guard delivers by the rules it has.",
+	}, []string{"shard"})
+	sliceRead = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "eventing_guard_endpoint_slice_last_read_timestamp_seconds",
+		Help: "When the guard last read the endpoint slice, which names the kcp shards; its start time before the first read.",
+	})
+	shardsNotLoaded = prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "eventing_guard_shards_not_loaded",
+		Help: "Shards in the endpoint slice whose Subscriptions the guard hasn't loaded, or whose watch is stuck. Events for Subscriptions it doesn't know get 503.",
+	})
 	watchRestarts = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "eventing_guard_watch_restarts_total",
-		Help: "Watches of a shard's Subscriptions that the guard started again because they fell behind what the shard lists.",
+		Help: "Watches of a shard's Subscriptions that the guard started again because they fell behind what the shard lists, or didn't load within 2 minutes.",
 	})
 )
 
-func init() {
-	ctrlmetrics.Registry.MustRegister(forwarded, dropped, sinkErrors, unknownKeys, signingKeys, keyErrors, watchRestarts)
+// RegisterMetrics makes the guard's metrics visible. Only the guard calls it:
+// the other components are the same binary, and would report a guard that
+// never reads the endpoint slice.
+func RegisterMetrics() {
+	ctrlmetrics.Registry.MustRegister(forwarded, dropped, sinkErrors, unknownKeys, signingKeys, keyErrors, watchRestarts,
+		outdatedRules, unknownSubscriptions, synced, shardAnswered, sliceRead, shardsNotLoaded)
+	sliceRead.SetToCurrentTime()
 }
 
 // KeysLoaded reports the keys the guard has now.
@@ -139,6 +172,28 @@ type Handler struct {
 	AllowPlainHTTP bool
 	Client         *http.Client
 	Log            *logger.Logger
+
+	// fingerprints has the last fingerprint a delivery to the sink carried,
+	// by delivery name: a dead letter's URL has none. Only names with a rule
+	// get in.
+	fingerprints sync.Map
+}
+
+// fingerprint returns the fingerprint that counts for a request, "" if it
+// isn't known. A dead letter always comes after failed deliveries to the sink,
+// through this guard; one that restarted since answers 503, and Knative tries
+// the dead letter again.
+func (h *Handler) fingerprint(name, inURL string, deadLetter bool) string {
+	if deadLetter {
+		last, _ := h.fingerprints.Load(name)
+		s, _ := last.(string)
+		return s
+	}
+	if last, ok := h.fingerprints.Load(name); !ok || last != inURL {
+		// clip, as it comes from outside; a longer one matches no rule.
+		h.fingerprints.Store(name, clip(inURL))
+	}
+	return inURL
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +209,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	name, inURL, _ := strings.Cut(name, "/")
 	if !h.Rules.HasSynced() {
 		// Not knowing the Subscriptions yet is no reason to let anything
 		// through, nor to lose it: Knative tries again.
@@ -164,8 +220,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		// Usually a Subscription the guard hasn't seen yet. If it is gone,
 		// the controller deletes its Trigger soon.
+		unknownSubscriptions.Inc()
+		h.fingerprints.Delete(name)
 		h.Log.Info().Str("delivery", clip(name)).Msg("no Subscription for this delivery")
 		http.Error(w, "unknown subscription", http.StatusServiceUnavailable)
+		return
+	}
+	if fingerprint := h.fingerprint(name, inURL, deadLetter); rule.Unsure && (fingerprint == "" || fingerprint != rule.Fingerprint) {
+		// The controller has seen another version of the Subscription than
+		// this guard, which can't tell from kcp which one is right.
+		outdatedRules.Inc()
+		h.Log.Info().Str("delivery", clip(name)).Msg("out of contact with kcp, and the Trigger has another version of the Subscription")
+		http.Error(w, "rule may be outdated", http.StatusServiceUnavailable)
 		return
 	}
 

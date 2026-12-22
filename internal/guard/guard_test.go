@@ -422,3 +422,48 @@ func TestGuardNotReady(t *testing.T) {
 	e.h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/s/sub-1", strings.NewReader("not an event")))
 	assert.Equal(t, http.StatusAccepted, rec.Code, "dropped as malformed")
 }
+
+// Out of contact with kcp, the guard delivers only if the Trigger carries the
+// version of the Subscription it has. In contact, it goes by its own rule. A
+// dead letter goes by what the last delivery to the sink carried.
+func TestGuardUnsure(t *testing.T) {
+	e := newEnv(t, subscription("acme"))
+	rule := e.h.Rules.(fakeRules).rules["sub-1"]
+	require.NotEmpty(t, rule.Fingerprint)
+	set := func(change func(*Rule)) {
+		r := rule
+		change(&r)
+		e.h.Rules.(fakeRules).rules["sub-1"] = r
+	}
+	outdated := testutil.ToFloat64(outdatedRules)
+	post := func(path, org string) int { return e.post(t, path, signed("1", org), false).Code }
+
+	assert.Equal(t, http.StatusOK, post("/d/sub-1", "acme"), "in contact, a dead letter needs nothing before it")
+	assert.Equal(t, http.StatusOK, post("/s/sub-1/other", "acme"), "in contact")
+	assert.Equal(t, http.StatusOK, post("/s/sub-1", "acme"), "no fingerprint")
+	assert.Equal(t, 2, e.sink.requests)
+	assert.InDelta(t, outdated, testutil.ToFloat64(outdatedRules), 0)
+
+	set(func(r *Rule) { r.Unsure = true })
+	assert.Equal(t, http.StatusServiceUnavailable, post("/d/sub-1", "acme"), "the last delivery had none")
+	assert.Equal(t, http.StatusOK, post("/s/sub-1/"+rule.Fingerprint, "acme"), "the same version")
+	assert.Equal(t, http.StatusOK, post("/d/sub-1", "acme"), "a dead letter after it")
+	assert.Equal(t, http.StatusAccepted, post("/s/sub-1/"+rule.Fingerprint, "globex"), "the other checks still count")
+	assert.Equal(t, 3, e.sink.requests)
+	assert.Equal(t, 2, e.dead.requests)
+	for _, path := range []string{"/s/sub-1", "/s/sub-1/", "/s/sub-1/" + rule.Fingerprint + "/x", "/s/sub-1/other", "/d/sub-1", "/d/sub-1/" + rule.Fingerprint} {
+		assert.Equal(t, http.StatusServiceUnavailable, post(path, "acme"), path)
+	}
+	assert.Equal(t, 3, e.sink.requests)
+	assert.Equal(t, 2, e.dead.requests)
+	assert.InDelta(t, outdated+7, testutil.ToFloat64(outdatedRules), 0)
+
+	set(func(r *Rule) { r.Unsure, r.Fingerprint = true, "" })
+	assert.Equal(t, http.StatusServiceUnavailable, post("/s/sub-1", "acme"), "two versions match nothing")
+
+	unknown := testutil.ToFloat64(unknownSubscriptions)
+	assert.Equal(t, http.StatusServiceUnavailable, post("/s/none/"+rule.Fingerprint, "acme"))
+	_, kept := e.h.fingerprints.Load("none")
+	assert.False(t, kept, "nothing is kept for names without a rule")
+	assert.InDelta(t, unknown+1, testutil.ToFloat64(unknownSubscriptions), 0)
+}

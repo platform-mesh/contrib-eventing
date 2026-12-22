@@ -38,8 +38,8 @@ spec:
           ports:
             - {name: http, containerPort: 8080}
             - {name: metrics, containerPort: 9090}
-          # Ready once it has read the Subscriptions. Until then it answers
-          # 503, so Knative retries.
+          # Ready once it has read the Subscriptions, and from then on also
+          # while kcp is down. Until then it answers 503, so Knative retries.
           readinessProbe:
             httpGet: {path: /readyz, port: 8090}
           livenessProbe:

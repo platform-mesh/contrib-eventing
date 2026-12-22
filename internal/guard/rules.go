@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/platform-mesh/contrib-eventing/api/v1alpha1"
@@ -21,6 +22,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -43,9 +45,15 @@ const (
 	// defaultTimeout bounds one read of the endpoint slice, one check of a
 	// shard and the start of one shard's watch.
 	defaultTimeout = 10 * time.Second
-	// defaultGrace is how long a shard may fail its checks, or be missing
-	// from the endpoint slice, before it counts.
+	// defaultGrace is how long a shard may be missing from the endpoint slice
+	// before its rules are dropped.
 	defaultGrace = 2 * time.Minute
+	// loadTime is how long a watch may take to load before another one is
+	// started.
+	loadTime = 2 * time.Minute
+	// contactChecks is how many checks may fail before the guard counts as
+	// out of contact, and no longer trusts its rules alone.
+	contactChecks = 3
 )
 
 // Rule is what one Subscription may get, read from the Subscription itself.
@@ -62,6 +70,13 @@ type Rule struct {
 	Sources map[string]bool
 	// Sink and DeadLetterSink are where the guard sends what passes.
 	Sink, DeadLetterSink string
+	// Fingerprint is the delivery.Fingerprint of the Subscription, or empty
+	// if the guard has two versions of it.
+	Fingerprint string
+	// Unsure is set by Rules.Get while the guard can't tell whether the
+	// Subscription has changed since: the rule then counts only for events
+	// that carry the same Fingerprint.
+	Unsure bool
 }
 
 func set(values []string) map[string]bool {
@@ -82,6 +97,8 @@ func RuleOf(sub *v1alpha1.Subscription) Rule {
 		Types:   set(sub.Spec.Filter.Types),
 		Sources: set(sub.Spec.Filter.Sources),
 		Sink:    sub.Spec.Sink.URI,
+
+		Fingerprint: delivery.Fingerprint(sub),
 	}
 	if d := sub.Spec.Delivery; d != nil && d.DeadLetterSink != nil {
 		r.DeadLetterSink = d.DeadLetterSink.URI
@@ -115,11 +132,15 @@ func both(a, b Rule) (Rule, bool) {
 	if a.Sink != b.Sink || a.DeadLetterSink != b.DeadLetterSink {
 		return Rule{}, false
 	}
+	if a.Fingerprint != b.Fingerprint {
+		a.Fingerprint = ""
+	}
 	return Rule{
 		Orgs:    intersect(a.Orgs, b.Orgs, true),
 		Types:   intersect(a.Types, b.Types, false),
 		Sources: intersect(a.Sources, b.Sources, true),
 		Sink:    a.Sink, DeadLetterSink: a.DeadLetterSink,
+		Fingerprint: a.Fingerprint,
 	}, true
 }
 
@@ -156,12 +177,19 @@ type startShardFunc func(ctx context.Context, url string, h toolscache.ResourceE
 // gives their delivery (delivery.Name). Its zero value is empty and not
 // synced.
 //
-// It is synced only while it watches every shard the eventing export's
-// endpoint slice names, at least one, and each of those has loaded its
-// Subscriptions and answered a check within the grace period. Otherwise the
-// guard answers 503 for every event: a guard that knows only some
-// Subscriptions, or old ones, must not pass for ready. A watch that falls
-// behind what its shard lists is started again.
+// It is synced once it watches every shard the eventing export's endpoint slice
+// names, at least one, and each of those has loaded its Subscriptions. Until
+// then the guard answers 503 for every event. From then on it stays synced
+// while it has a shard, also if kcp is down: nobody can change a Subscription
+// then, and an unready guard loses every org's events.
+//
+// The guard may also be the only one cut off, though, while Subscriptions
+// change. So while it is out of contact with any shard, Get marks all rules
+// Unsure, as a workspace may have moved to that shard, and they
+// count only for events whose Trigger carries the same version of the
+// Subscription (delivery.Fingerprint); the controller, with its own connection,
+// keeps that up to date. A watch that falls behind what its shard lists is
+// replaced; until the new one has loaded, the old one's rules are Unsure too.
 type Rules struct {
 	// Config points at eventing's workspace, EndpointSlice is the eventing
 	// export's APIExportEndpointSlice.
@@ -173,9 +201,8 @@ type Rules struct {
 	// Timeout bounds one read of the endpoint slice, one check of a shard
 	// and the start of one shard's watch. Zero is 10 s.
 	Timeout time.Duration
-	// Grace is how long a shard may fail its checks before the guard is
-	// unready, and how long a shard may be missing from the endpoint slice
-	// before its rules are dropped. Zero is 2 minutes.
+	// Grace is how long a shard may be missing from the endpoint slice before
+	// its rules are dropped. Zero is 2 minutes.
 	Grace time.Duration
 	Log   *logger.Logger
 
@@ -190,14 +217,23 @@ type Rules struct {
 	rules map[string]*entry
 	// shards by the URL of their virtual workspace.
 	shards map[string]*shard
+	// next are the watches that will replace a stuck one in shards once they
+	// have loaded, by the same URL. Until then both have their copies of the
+	// rules, and only what both allow passes.
+	next map[string]*shard
+	// loaded is set once every shard has loaded, and unset when the last
+	// shard is gone.
+	loaded atomic.Bool
 	// starting are the URLs whose watch is still being started, also after
 	// the guard gave up waiting for it.
 	starting map[string]bool
 	// sliceRead is set while the last read of the endpoint slice named at
 	// least one shard and every one of them is watched.
 	sliceRead bool
-	// sliceReadAt is when the endpoint slice was last read.
+	// sliceReadAt is when the endpoint slice was last read, and urls what it
+	// named.
 	sliceReadAt time.Time
+	urls        []string
 }
 
 // entry is what the shards say about one Subscription.
@@ -205,11 +241,11 @@ type entry struct {
 	// copies has one copy of the rule per shard that has the Subscription:
 	// while a workspace moves, two shards may.
 	copies map[*shard]Rule
-	// goneOn is the shard that reported the Subscription going away while
-	// another shard still had a copy. Nothing passes for it until every
+	// goneOn is the URL of the shard that reported the Subscription going
+	// away while another shard still had a copy. Nothing passes for it until every
 	// copy is gone, or that shard has it again. Subscriptions carry the
 	// controller's finalizer, so a deletion shows as going away first.
-	goneOn *shard
+	goneOn string
 }
 
 // shard is the watch of one shard. Its fields are guarded by Rules.mu.
@@ -222,6 +258,14 @@ type shard struct {
 	answered time.Time
 	// missingSince is when the endpoint slice stopped naming the shard.
 	missingSince time.Time
+	// stuck is set when the watch fell behind the shard's list or didn't load
+	// in time, until another one replaces it.
+	stuck bool
+	// late is set with stuck if it didn't load in time. If it loads after
+	// all, it is as good as any.
+	late bool
+	// started is when the watch was started.
+	started time.Time
 	// seen has the resourceVersion of every Subscription the watch
 	// delivered and still has, by delivery name.
 	seen map[string]string
@@ -397,6 +441,10 @@ func (r *Rules) every() time.Duration   { return orDefault(r.Every, defaultEvery
 func (r *Rules) timeout() time.Duration { return orDefault(r.Timeout, defaultTimeout) }
 func (r *Rules) grace() time.Duration   { return orDefault(r.Grace, defaultGrace) }
 
+// contact is how long ago kcp may have answered last for the guard to trust
+// its rules alone.
+func (r *Rules) contact() time.Duration { return contactChecks * r.every() }
+
 func orDefault(d, def time.Duration) time.Duration {
 	if d <= 0 {
 		return def
@@ -419,9 +467,13 @@ func (r *Rules) run(ctx context.Context) {
 	defer t.Stop()
 	for {
 		r.checkShards(ctx)
+		if err := r.replaceStuck(ctx); err != nil {
+			r.Log.Info().Err(err).Msg("a stuck watch isn't replaced yet")
+		}
 		if err := r.syncShards(ctx); err != nil {
 			r.Log.Info().Err(err).Str("endpointSlice", r.EndpointSlice).Msg("not watching every shard")
 		}
+		r.countNotLoaded()
 		select {
 		case <-ctx.Done():
 			return
@@ -433,9 +485,8 @@ func (r *Rules) run(ctx context.Context) {
 // checkShards lists the Subscriptions of every watched shard, all at once,
 // and notes which answered. A shard that refuses, throttles or hangs fails
 // the check; its watch would only retry quietly. A watch that stays behind
-// the list, as a watch that is stuck while the shard still answers, is
-// stopped; the next syncShards starts it again, and the guard is unready
-// until the new watch has loaded.
+// the list, as a watch that is stuck while the shard still answers, is marked;
+// replaceStuck starts another one.
 func (r *Rules) checkShards(ctx context.Context) {
 	r.mu.RLock()
 	var shards []*shard
@@ -446,7 +497,7 @@ func (r *Rules) checkShards(ctx context.Context) {
 	}
 	r.mu.RUnlock()
 	errs := make([]error, len(shards))
-	stuckOn := make([]string, len(shards))
+	stuckOn, late := make([]string, len(shards)), make([]bool, len(shards))
 	var wg sync.WaitGroup
 	for i, s := range shards {
 		wg.Go(func() {
@@ -459,7 +510,7 @@ func (r *Rules) checkShards(ctx context.Context) {
 			now := r.clock()
 			// Compare outside the write lock, so events aren't held up.
 			r.mu.RLock()
-			synced := r.current(s) && s.watch.synced()
+			synced := r.current(s) && !s.stuck && s.watch.synced()
 			seen, news, last := maps.Clone(s.seen), s.news, s.last
 			r.mu.RUnlock()
 			var (
@@ -477,17 +528,22 @@ func (r *Rules) checkShards(ctx context.Context) {
 				return
 			}
 			s.answered = now
+			shardAnswered.WithLabelValues(s.url).Set(float64(now.Unix()))
 			switch {
 			case !synced:
-				// Still loading: the watch is behind by design.
+				// Still loading, or already known to be stuck.
 				s.last = nil
+				if !s.stuck && now.Sub(s.started) >= loadTime {
+					late[i] = true
+					s.stuck, s.late = true, true
+					watchRestarts.Inc()
+				}
 			case s.news != news:
 				// It delivered meanwhile; compare again next time.
 			case stuck:
 				stuckOn[i] = name
-				r.removeShard(s)
-				// The slice still names the shard, which isn't watched now.
-				r.sliceRead = false
+				s.stuck = true
+				s.last = nil
 				watchRestarts.Inc()
 			default:
 				s.last = next
@@ -501,31 +557,136 @@ func (r *Rules) checkShards(ctx context.Context) {
 		}
 		if stuckOn[i] != "" {
 			r.Log.Info().Str("url", shards[i].url).Str("delivery", clip(stuckOn[i])).
-				Msg("the watch fell behind the shard's list; starting it again")
+				Msg("the watch fell behind the shard's list; starting another")
+		}
+		if late[i] {
+			r.Log.Info().Str("url", shards[i].url).Msg("the watch didn't load in time; starting another")
 		}
 	}
+}
+
+// replaceStuck starts another watch for every shard whose watch is stuck, and
+// puts it in the stuck one's place once it has loaded. Until then the guard
+// keeps the stuck watch's rules, marked Unsure.
+func (r *Rules) replaceStuck(ctx context.Context) error {
+	r.mu.RLock()
+	var urls []string
+	for url, s := range r.shards {
+		if s.stuck {
+			urls = append(urls, url)
+		}
+	}
+	r.mu.RUnlock()
+	errs := make([]error, len(urls))
+	var wg sync.WaitGroup
+	for i, url := range urls {
+		wg.Go(func() {
+			r.mu.Lock()
+			if s := r.shards[url]; s != nil && s.late && s.watch.synced != nil && s.watch.synced() {
+				s.stuck, s.late = false, false
+				if n := r.next[url]; n != nil {
+					r.removeShard(n)
+				}
+				r.mu.Unlock()
+				return
+			}
+			if n := r.next[url]; n != nil && !n.started.IsZero() && r.clock().Sub(n.started) >= loadTime &&
+				(n.watch.synced == nil || !n.watch.synced()) {
+				// It doesn't load either.
+				r.removeShard(n)
+				watchRestarts.Inc()
+			}
+			started, starting := r.next[url] != nil, r.starting[url]
+			r.mu.Unlock()
+			if !started {
+				if starting {
+					errs[i] = fmt.Errorf("shard %s: an earlier start of its watch hasn't finished", url)
+					return
+				}
+				if err := r.watchShard(ctx, url, true); err != nil {
+					errs[i] = fmt.Errorf("shard %s: %w", url, err)
+					return
+				}
+			}
+			// Usually it loads in a moment; otherwise the next round looks
+			// again.
+			if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, r.timeout(), true,
+				func(context.Context) (bool, error) { return r.promote(url), nil }); err != nil {
+				errs[i] = fmt.Errorf("shard %s: the new watch hasn't loaded yet", url)
+				return
+			}
+			r.Log.Info().Str("url", url).Msg("replaced the stuck watch")
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+// promote puts the loaded new watch of url in the stuck one's place, or
+// reports false if it hasn't loaded.
+func (r *Rules) promote(url string) bool {
+	now := r.clock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, old := r.next[url], r.shards[url]
+	if n == nil || old == nil || n.watch.synced == nil || !n.watch.synced() {
+		return false
+	}
+	n.answered = now
+	n.missingSince = old.missingSince
+	old.cancel()
+	delete(r.next, url)
+	r.shards[url] = n
+	for name, e := range r.rules {
+		if _, ok := e.copies[n]; ok && e.goneOn == url {
+			// The old watch reported it, and the new one has it.
+			e.goneOn = ""
+		}
+		r.forget(old, name)
+	}
+	return true
+}
+
+// countNotLoaded reports whether the guard is synced, and the shards in the
+// endpoint slice without a loaded, working watch.
+func (r *Rules) countNotLoaded() {
+	if r.HasSynced() {
+		synced.Set(1)
+	} else {
+		synced.Set(0)
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	n := 0
+	for _, url := range r.urls {
+		if s := r.shards[url]; s == nil || s.stuck || s.watch.synced == nil || !s.watch.synced() {
+			n++
+		}
+	}
+	shardsNotLoaded.Set(float64(n))
 }
 
 var errNoShards = errors.New("the endpoint slice names no shard")
 
 // syncShards starts a watch for every shard in the endpoint slice and stops
 // the watches of shards that have been missing from it for the grace period.
-// The guard is unready unless the slice was read, named a shard, and every
-// shard in it is watched.
+// The guard isn't synced until the slice was read, named a shard, and every
+// shard in it is watched. Afterwards the rules are Unsure while that isn't so.
 func (r *Rules) syncShards(ctx context.Context) error {
 	readCtx, cancel := context.WithTimeout(ctx, r.timeout())
 	urls, err := r.readSlice(readCtx)
 	cancel()
 	if err != nil {
 		// The shards watched so far stay watched and keep their rules:
-		// their watches don't depend on the slice. A slice that can't be
-		// read for the grace period makes the guard unready: it wouldn't
-		// see shards come and go.
+		// their watches don't depend on the slice. Once the last read is too
+		// old, the rules are Unsure: the guard wouldn't see shards come and
+		// go.
 		return fmt.Errorf("read endpoint slice: %w", err)
 	}
 	now := r.clock()
 	r.mu.Lock()
-	r.sliceReadAt = now
+	r.sliceReadAt, r.urls = now, urls
+	sliceRead.Set(float64(now.Unix()))
 	for url, s := range r.shards {
 		switch {
 		case slices.Contains(urls, url):
@@ -534,6 +695,9 @@ func (r *Rules) syncShards(ctx context.Context) error {
 			s.missingSince = now
 		case now.Sub(s.missingSince) >= r.grace():
 			r.removeShard(s)
+			if n := r.next[url]; n != nil {
+				r.removeShard(n)
+			}
 			r.Log.Info().Str("url", url).Msg("shard gone from the endpoint slice")
 		}
 	}
@@ -570,7 +734,7 @@ func (r *Rules) syncShards(ctx context.Context) error {
 			continue
 		}
 		wg.Go(func() {
-			if err := r.watchShard(ctx, url); err != nil {
+			if err := r.watchShard(ctx, url, false); err != nil {
 				fail(fmt.Errorf("shard %s: %w", url, err))
 				return
 			}
@@ -583,7 +747,8 @@ func (r *Rules) syncShards(ctx context.Context) error {
 	for _, url := range started {
 		r.Log.Info().Str("url", url).Msg("watching Subscriptions on a shard")
 	}
-	// A shard the guard doesn't watch keeps it unready until the next try.
+	// Until the next try, the guard isn't sure of its rules: a workspace may
+	// have moved to a shard it doesn't watch.
 	r.setSliceRead(len(errs) == 0)
 	return errors.Join(errs...)
 }
@@ -599,20 +764,24 @@ func (r *Rules) setSliceRead(v bool) {
 const startTries = 3
 
 // watchShard starts the watch of one shard, and gives up after startTries
-// timeouts.
+// timeouts. With replace, it is the next watch of a shard whose watch is stuck.
 // The shard is registered before its watch starts, so its first events find
 // it; a watch that didn't start is removed again with what it sent.
-func (r *Rules) watchShard(ctx context.Context, url string) error {
+func (r *Rules) watchShard(ctx context.Context, url string, replace bool) error {
 	shardCtx, cancel := context.WithCancel(ctx)
-	s := &shard{url: url, cancel: cancel}
+	s := &shard{url: url, cancel: cancel, started: r.clock()}
 	r.mu.Lock()
 	if r.shards == nil {
-		r.shards = map[string]*shard{}
+		r.shards, r.next = map[string]*shard{}, map[string]*shard{}
 	}
 	if r.starting == nil {
 		r.starting = map[string]bool{}
 	}
-	r.shards[url] = s
+	if replace {
+		r.next[url] = s
+	} else {
+		r.shards[url] = s
+	}
 	r.starting[url] = true
 	r.mu.Unlock()
 
@@ -644,6 +813,9 @@ func (r *Rules) watchShard(ctx context.Context, url string) error {
 	}
 	s.watch = res.watch
 	s.answered = r.clock()
+	if !replace {
+		shardAnswered.WithLabelValues(url).Set(float64(s.answered.Unix()))
+	}
 	return nil
 }
 
@@ -658,6 +830,9 @@ func (r *Rules) handler(s *shard) toolscache.ResourceEventHandler {
 func (r *Rules) stopShards() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	for _, s := range r.next {
+		r.removeShard(s)
+	}
 	for _, s := range r.shards {
 		r.removeShard(s)
 	}
@@ -671,24 +846,39 @@ func (r *Rules) removeShard(s *shard) {
 	s.cancel()
 	if r.shards[s.url] == s {
 		delete(r.shards, s.url)
+		shardAnswered.DeleteLabelValues(s.url)
+		if len(r.shards) == 0 {
+			r.loaded.Store(false)
+		}
+	}
+	if r.next[s.url] == s {
+		delete(r.next, s.url)
 	}
 	for name := range r.rules {
 		r.forget(s, name)
 	}
 }
 
-// current reports whether s is a shard the guard watches. r.mu is held.
+// current reports whether s is a shard the guard watches, also if it will
+// replace a stuck watch. r.mu is held.
 func (r *Rules) current(s *shard) bool {
-	return s != nil && r.shards[s.url] == s
+	return s != nil && (r.shards[s.url] == s || r.next[s.url] == s)
 }
 
-// HasSynced reports whether every shard the endpoint slice names is watched,
-// has loaded its Subscriptions, and answered a check within the grace period.
+// HasSynced reports whether every shard the endpoint slice named was watched
+// and had loaded its Subscriptions once, and the guard still has a shard. It
+// stays true while kcp doesn't answer.
 func (r *Rules) HasSynced() bool {
 	now := r.clock()
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if !r.sliceRead || len(r.shards) == 0 || now.Sub(r.sliceReadAt) >= r.grace() {
+	if len(r.shards) == 0 {
+		return false
+	}
+	if r.loaded.Load() {
+		return true
+	}
+	if !r.sliceRead || now.Sub(r.sliceReadAt) >= r.grace() {
 		return false
 	}
 	for _, s := range r.shards {
@@ -699,18 +889,38 @@ func (r *Rules) HasSynced() bool {
 			return false
 		}
 	}
+	// removeShard, which unsets it, holds the write lock.
+	r.loaded.Store(true)
 	return true
+}
+
+// unsure reports whether a Subscription may have changed without the guard
+// seeing it: one it knows from one shard may have moved to another, so any shard
+// that isn't in order counts for all. r.mu is held.
+func (r *Rules) unsure() bool {
+	now := r.clock()
+	if !r.sliceRead || now.Sub(r.sliceReadAt) >= r.contact() {
+		return true
+	}
+	for _, s := range r.shards {
+		if s.stuck || !s.missingSince.IsZero() || s.watch.synced == nil || !s.watch.synced() ||
+			now.Sub(s.answered) >= r.contact() {
+			return true
+		}
+	}
+	return false
 }
 
 // Get returns the rule of the delivery name. If two shards have the
 // Subscription, as while its workspace moves, it is what both copies allow,
 // and nothing if they send to different places or one shard said it is going
-// away.
+// away. The rule is Unsure while the guard is out of contact with the endpoint
+// slice or any shard.
 func (r *Rules) Get(name string) (Rule, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	e := r.rules[name]
-	if e == nil || e.goneOn != nil {
+	if e == nil || e.goneOn != "" {
 		return Rule{}, false
 	}
 	var (
@@ -727,6 +937,7 @@ func (r *Rules) Get(name string) (Rule, bool) {
 			return Rule{}, false
 		}
 	}
+	rule.Unsure = r.unsure()
 	return rule, found
 }
 
@@ -767,7 +978,7 @@ func (r *Rules) set(s *shard, obj any) {
 		// copy on another shard.
 		r.forget(s, name)
 		if e := r.rules[name]; e != nil {
-			e.goneOn = s
+			e.goneOn = s.url
 		}
 		return
 	}
@@ -779,9 +990,10 @@ func (r *Rules) set(s *shard, obj any) {
 		e = &entry{copies: map[*shard]Rule{}}
 		r.rules[name] = e
 	}
-	if e.goneOn == s {
-		// Made again where it went away.
-		e.goneOn = nil
+	if n := r.next[s.url]; e.goneOn == s.url && (n == nil || n == s) {
+		// Made again where it went away. A stuck watch that is being replaced
+		// can't say that.
+		e.goneOn = ""
 	}
 	e.copies[s] = RuleOf(sub)
 }

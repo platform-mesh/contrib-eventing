@@ -4,9 +4,9 @@
 # from the sample provider and the membership adapter; three Subscriptions see
 # org A only, org B only, and every org. Then the checks behind the Trigger
 # filters are tried one by one: a Trigger whose org filter is gone, events
-# posted straight to the delivery guard, the NetworkPolicy in front of it, and
-# sink hosts allowed for some orgs only. Leaves the installation as it found
-# it.
+# posted straight to the delivery guard, a guard cut off from kcp, the
+# NetworkPolicy in front of it, and sink hosts allowed for some orgs only.
+# Leaves the installation as it found it.
 source "$(dirname "$0")/../hack/lib.sh"
 source "$ROOT/hack/steps/00-preflight.sh" >/dev/null
 
@@ -65,11 +65,12 @@ forward() {
 }
 
 cleanup() {
+  [[ -z ${guard_ip:-} ]] || cut_off -D >/dev/null 2>&1 || true
   kind_kubectl -n "$NS" scale deploy/eventing-subscription-controller --replicas=1 >/dev/null 2>&1 || true
   for p in "${pfs[@]}"; do kill "$p" 2>/dev/null || true; done
   rm -f "${pf_logs[@]}"
   for s in "${sinks[@]}" iso-org-sink; do admin delete subscription "$s" --ignore-not-found --timeout=60s >/dev/null 2>&1 || true; done
-  for s in "${sinks[@]}"; do kind_kubectl -n "$SINK_NS" delete deploy/"$s" svc/"$s" --ignore-not-found --wait=false >/dev/null 2>&1 || true; done
+  for s in "${sinks[@]}" iso-new; do kind_kubectl -n "$SINK_NS" delete deploy/"$s" svc/"$s" --ignore-not-found --wait=false >/dev/null 2>&1 || true; done
   release_bindings "root:orgs:$ORG_B" "$EXPORT" >/dev/null 2>&1 || true
   kcp root:orgs delete account "$ORG_B" --ignore-not-found --wait=false >/dev/null 2>&1 || true
   "$ROOT/hack/add-member.sh" --remove "$DEMO_USER" member >/dev/null 2>&1 || true
@@ -78,11 +79,11 @@ trap cleanup EXIT
 
 log "Three sinks: org A, org B, every org"
 image=$(kind_kubectl -n "$SINK_NS" get deploy event-display -o jsonpath='{.spec.template.spec.containers[0].image}')
-for s in "${sinks[@]}"; do
+for s in "${sinks[@]}" iso-new; do
   kind_kubectl -n "$SINK_NS" create deploy "$s" --image="$image" --port=8080 >/dev/null
   kind_kubectl -n "$SINK_NS" expose deploy "$s" --port=80 --target-port=8080 >/dev/null
 done
-for s in "${sinks[@]}"; do kind_kubectl -n "$SINK_NS" rollout status "deploy/$s" --timeout=120s >/dev/null; done
+for s in "${sinks[@]}" iso-new; do kind_kubectl -n "$SINK_NS" rollout status "deploy/$s" --timeout=120s >/dev/null; done
 subscribe() { # subscribe <name> <orgs as JSON, or null>
   admin apply -f - >/dev/null <<EOT
 apiVersion: eventing.platform-mesh.io/v1alpha1
@@ -91,7 +92,7 @@ metadata: {name: $1}
 spec:
   filter: {types: [$TYPE, $GRANTED], orgs: $2}
   sink: {uri: "http://$1.$SINK_NS.svc.cluster.local"}
-  delivery: {retry: 3, backoffDelay: PT0.5S}
+  delivery: {retry: 3, backoffDelay: PT0.5S, deadLetterSink: {uri: "http://$1.$SINK_NS.svc.cluster.local"}}
 EOT
 }
 subscribe iso-a "[$ORG_A]"
@@ -100,7 +101,7 @@ subscribe iso-all null
 for s in "${sinks[@]}"; do wait_for "Subscription $s to be Ready" 120 ready "$s"; done
 pass "Subscriptions Ready"
 uri=$(kind_kubectl -n "$NS" get trigger "$(trigger_of iso-a)" -o jsonpath='{.spec.subscriber.uri}')
-[[ $uri == "http://eventing-guard.$NS.svc.cluster.local/s/$(trigger_of iso-a)" ]] &&
+[[ $uri =~ ^"http://eventing-guard.$NS.svc.cluster.local/s/$(trigger_of iso-a)/"[0-9a-f]{32}$ ]] &&
   pass "the Trigger delivers to the guard" || fail "Trigger subscriber: $uri"
 sleep 5
 
@@ -252,6 +253,46 @@ drop_case "a key the platform doesn't have" bad_signature "$to_b" "$id" "$ORG_B"
 id=iso-wrong-org-$RANDOM
 drop_case "signed $ORG_B event to org A's Subscription" org_not_allowed "$to_a" "$id" "$ORG_B" \
   "$(sig k1 "$key" "$id" "$TYPE" "$SOURCE" "$ORG_B")" iso-a
+
+log "The guard cut off from kcp, while a sink changes"
+# The node drops the guard's TCP traffic, except with Knative (the guard's port
+# 8080) and the sinks (their port 8080). DNS is UDP. Both directions: an open
+# watch would still bring the guard changes if only its own packets were dropped.
+guard_ip=$(kind_kubectl -n "$NS" get pod -l app.kubernetes.io/component=guard,app.kubernetes.io/instance="$PROVIDER" -o jsonpath='{.items[0].status.podIP}')
+node=$(kind_kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
+cut_off() { # cut_off <-I or -D>
+  local direction result=0
+  for direction in -s -d; do
+    docker exec "$node" iptables "$1" FORWARD "$direction" "$guard_ip" -p tcp ! --sport 8080 ! --dport 8080 -j DROP || result=1
+  done
+  return "$result"
+}
+metric() { curl -s "http://127.0.0.1:$METRICS/metrics" | awk -v n="$1" 'index($0, n) == 1 { v = $2 } END { printf "%.0f", v }'; }
+answered_ago() { echo $(($(date +%s) - $(metric eventing_guard_shard_last_answer_timestamp_seconds))); }
+out_of_contact() { (($(answered_ago) > 32)); }
+in_contact() { (($(answered_ago) < 12)); }
+channel_sub() { kind_kubectl -n "$NS" get subscriptions.messaging.knative.dev -o json | jq -r --arg t "$to_b" '.items[] | select(any(.metadata.ownerReferences[]; .name == $t)) | .metadata.uid'; }
+uri_of() { kind_kubectl -n "$NS" get trigger "$1" -o jsonpath='{.spec.subscriber.uri}'; }
+sub_uid=$(channel_sub) old_uri=$(uri_of "$to_b") outdated=$(metric eventing_guard_outdated_rule_total)
+cut_off -I
+within 60 out_of_contact && pass "the guard hears nothing from kcp" || fail "still in contact: $(answered_ago) s ago"
+admin patch subscription iso-b --type merge -p "{\"spec\":{\"sink\":{\"uri\":\"http://iso-new.$SINK_NS.svc.cluster.local\"}}}" >/dev/null
+new_uri() { [[ $(uri_of "$to_b") != "$old_uri" ]]; }
+within 30 new_uri && pass "the controller puts a new fingerprint into the Trigger" || fail "Trigger unchanged"
+sleep 5
+cut_a=$(emit_id "$ORG_A") cut_b=$(emit_id "$ORG_B")
+within 30 has iso-a "$cut_a" && pass "an unchanged Subscription still gets events" || fail "iso-a didn't get $cut_a"
+# 4 tries at the sink and 4 at the dead letter sink, which is iso-b too.
+held_back() { (($(metric eventing_guard_outdated_rule_total) >= outdated + 8)); }
+within 45 held_back && ! has iso-b "$cut_b" && ! has iso-new "$cut_b" &&
+  pass "the changed one's events are held back, dead letters too, not sent to the old sink" ||
+  fail "outdated: $outdated -> $(metric eventing_guard_outdated_rule_total), old sink: $(has iso-b "$cut_b" && echo yes || echo no), new sink: $(has iso-new "$cut_b" && echo yes || echo no)"
+cut_off -D
+within 90 in_contact && pass "the guard is in contact again" || fail "last answer $(answered_ago) s ago"
+new_b() { local id; id=$(emit_id "$ORG_B"); sleep 2; has iso-new "$id" && ! has iso-b "$id"; }
+within 40 new_b && pass "events go to the new sink" || fail "the new sink gets nothing"
+[[ -n $sub_uid && $(channel_sub) == "$sub_uid" ]] && pass "Knative kept the channel subscription" || fail "channel subscription $sub_uid -> $(channel_sub)"
+admin patch subscription iso-b --type merge -p "{\"spec\":{\"sink\":{\"uri\":\"http://iso-b.$SINK_NS.svc.cluster.local\"}}}" >/dev/null
 
 log "Only the broker filter reaches the guard"
 # in_pod <image> <command...>: the command's output, from a fresh pod in "default".
