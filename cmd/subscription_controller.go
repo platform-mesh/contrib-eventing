@@ -14,10 +14,11 @@ import (
 
 	providersv1alpha1 "github.com/platform-mesh/contrib-eventing/api/providers/v1alpha1"
 	"github.com/platform-mesh/contrib-eventing/api/v1alpha1"
+	"github.com/platform-mesh/contrib-eventing/internal/allowlist"
 	"github.com/platform-mesh/contrib-eventing/internal/config"
 	"github.com/platform-mesh/contrib-eventing/internal/controller/subscription"
 	"github.com/platform-mesh/contrib-eventing/internal/delivery/knative"
-	"github.com/platform-mesh/contrib-eventing/internal/ingressidentity"
+	"github.com/platform-mesh/contrib-eventing/internal/kcpidentity"
 	"github.com/platform-mesh/contrib-eventing/internal/kcpsetup"
 	pmcontext "go.platform-mesh.io/golang-commons/context"
 
@@ -49,28 +50,42 @@ func init() {
 	subscriptionControllerCfg.AddFlags(subscriptionControllerCmd.Flags())
 }
 
-// addIngressIdentity keeps the ingress' own kcp identity, read-only for the
-// providers export, as a runnable of the manager, so only the leader writes
-// tokens. See internal/ingressidentity.
-func addIngressIdentity(mgr mcmanager.Manager, cfg config.SubscriptionControllerConfig, kcpCfg *rest.Config, local ctrlruntimeclient.Client, scheme *runtime.Scheme) { // coverage-ignore
-	if cfg.IngressKCPSecret == "" {
-		log.Warn().Msg("no --ingress-kcp-secret: the ingress needs another kcp kubeconfig to read EventPublishers")
-		return
-	}
+// addIdentities keeps the kcp identities of the ingress, read-only for the
+// providers export, and of the delivery guard, read-only for Subscriptions, as
+// runnables of the manager, so only the leader writes tokens. See
+// internal/kcpidentity.
+func addIdentities(mgr mcmanager.Manager, cfg config.SubscriptionControllerConfig, kcpCfg *rest.Config, local ctrlruntimeclient.Client, scheme *runtime.Scheme) { // coverage-ignore
 	kcp, err := ctrlruntimeclient.New(kcpCfg, ctrlruntimeclient.Options{Scheme: scheme})
 	if err != nil {
-		log.Fatal().Err(err).Msg("unable to create kcp client for the ingress' identity")
+		log.Fatal().Err(err).Msg("unable to create kcp client for the identities")
 	}
-	id := &ingressidentity.Identity{
-		KCP: kcp, KCPConfig: kcpCfg, Local: local,
-		SecretNamespace: cfg.BrokerNamespace, SecretName: cfg.IngressKCPSecret,
-		Export: kcpsetup.ProvidersExportName, EndpointSlice: cfg.ProvidersEndpointSlice,
-		Lifetime: cfg.IngressTokenLifetime, Log: log,
+	var ids []*kcpidentity.Identity
+	if cfg.IngressKCPSecret != "" {
+		ids = append(ids, &kcpidentity.Identity{
+			Name: kcpidentity.IngressName, ExtraRules: kcpidentity.IngressClaimRules,
+			SecretName: cfg.IngressKCPSecret, Export: kcpsetup.ProvidersExportName, EndpointSlice: cfg.ProvidersEndpointSlice,
+		})
+	} else {
+		log.Warn().Msg("no --ingress-kcp-secret: the ingress needs another kcp kubeconfig to read EventPublishers")
 	}
-	if err := mgr.GetLocalManager().Add(manager.RunnableFunc(func(ctx context.Context) error {
-		return id.Run(ctx, time.Minute)
-	})); err != nil {
-		log.Fatal().Err(err).Msg("unable to add the ingress' identity")
+	if cfg.GuardKCPSecret != "" {
+		ids = append(ids, &kcpidentity.Identity{
+			Name:       kcpidentity.GuardName,
+			SecretName: cfg.GuardKCPSecret, Export: kcpsetup.ExportName, EndpointSlice: cfg.APIExportEndpointSlice,
+			// The guard reads the slice by name every few seconds.
+			GetSliceOnly: true,
+		})
+	} else {
+		log.Warn().Msg("no --guard-kcp-secret: the delivery guard needs another kcp kubeconfig to read Subscriptions")
+	}
+	for _, id := range ids {
+		id.KCP, id.KCPConfig, id.Local = kcp, kcpCfg, local
+		id.SecretNamespace, id.Lifetime, id.Log = cfg.BrokerNamespace, cfg.IngressTokenLifetime, log
+		if err := mgr.GetLocalManager().Add(manager.RunnableFunc(func(ctx context.Context) error {
+			return id.Run(ctx, time.Minute)
+		})); err != nil {
+			log.Fatal().Err(err).Str("identity", id.Name).Msg("unable to add a kcp identity")
+		}
 	}
 }
 
@@ -126,13 +141,18 @@ func runSubscriptionController(_ *cobra.Command, _ []string) { // coverage-ignor
 	if err != nil {
 		log.Fatal().Err(err).Msg("unable to create client for the local cluster")
 	}
+	orgSinks, err := allowlist.ParseOrgHosts(subscriptionControllerCfg.OrgSinkHosts)
+	if err != nil {
+		log.Fatal().Err(err).Msg("invalid --org-sink-hosts")
+	}
+	sinks := allowlist.List{Platform: subscriptionControllerCfg.AllowedSinkHosts, Orgs: orgSinks}
 	r := &subscription.Reconciler{
 		Manager:             mgr,
-		Delivery:            &knative.Backend{Client: localClient, Namespace: subscriptionControllerCfg.BrokerNamespace},
-		AllowedSinkHosts:    subscriptionControllerCfg.AllowedSinkHosts,
+		Delivery:            &knative.Backend{Client: localClient, Namespace: subscriptionControllerCfg.BrokerNamespace, GuardURL: subscriptionControllerCfg.GuardURL},
+		Sinks:               sinks,
 		AllowPlainHTTPSinks: subscriptionControllerCfg.AllowPlainHTTPSinks,
 	}
-	if len(r.AllowedSinkHosts) == 0 {
+	if r.Sinks.Empty() {
 		log.Warn().Msg("no --allowed-sink-hosts: no Subscription will get events")
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
@@ -140,7 +160,7 @@ func runSubscriptionController(_ *cobra.Command, _ []string) { // coverage-ignor
 	}
 
 	startPublisher(ctx, subscriptionControllerCfg, kcpCfg, localCfg, scheme)
-	addIngressIdentity(mgr, subscriptionControllerCfg, kcpCfg, localClient, scheme)
+	addIdentities(mgr, subscriptionControllerCfg, kcpCfg, localClient, scheme)
 
 	log.Info().Msg("starting manager")
 	if err := mgr.Start(ctx); err != nil {

@@ -24,11 +24,13 @@ import (
 	"github.com/platform-mesh/contrib-eventing/internal/delivery/knative"
 	"github.com/platform-mesh/contrib-eventing/internal/ingress"
 	"github.com/platform-mesh/contrib-eventing/internal/publish"
+	"github.com/platform-mesh/contrib-eventing/internal/signing"
 	pmcontext "go.platform-mesh.io/golang-commons/context"
 
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
+	ctrl "sigs.k8s.io/controller-runtime"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -45,6 +47,7 @@ func init() {
 }
 
 func runIngress(_ *cobra.Command, _ []string) { // coverage-ignore
+	ctrl.SetLogger(log.ComponentLogger("controller-runtime").Logr())
 	cfg := ingressCfg
 	ctx, _, shutdown := pmcontext.StartContext(log, cfg, defaultCfg.ShutdownTimeout)
 	defer shutdown()
@@ -76,10 +79,40 @@ func runIngress(_ *cobra.Command, _ []string) { // coverage-ignore
 			ingress.NewJWTPrecheck(&ingress.TokenReviewer{Kube: kube, Audience: cfg.Audience}, cfg.Audience, ingress.FetchJWKS(jwksClient, restCfg.Host), log),
 			time.Minute, 1000),
 		Publishers: cfg.Publishers,
-		Log:        log,
+		Limits: &ingress.Limits{
+			PerOrg:      ingress.Limit{Rate: cfg.LimitPerOrg, Burst: cfg.LimitPerOrgBurst},
+			PerProvider: ingress.Limit{Rate: cfg.LimitPerProvider, Burst: cfg.LimitPerProviderBurst},
+		},
+		Log: log,
 		Forward: func(ctx context.Context, e cloudevents.Event) error {
 			return pub.Publish(ctx, broker, e)
 		},
+	}
+	if cfg.SigningKeys != "" {
+		keys, problems, err := signing.NewKeyRing(cfg.SigningKeys)
+		if err != nil {
+			log.Fatal().Err(err).Msg("unable to load the signing keys")
+		}
+		if problems != nil {
+			log.Error().Err(problems).Msg("some signing keys can't be read")
+		}
+		if h.Signer, err = signing.NewRingSigner(keys, cfg.SigningKeyID); err != nil {
+			log.Fatal().Err(err).Msg("unable to sign events")
+		}
+		// The guard reads the Secret again too, so both follow it. A key
+		// must still never change in place: the two pods see the change a
+		// minute or so apart, and the guard drops what doesn't verify.
+		go keys.Watch(ctx, 15*time.Second,
+			func(k signing.Keys) {
+				if _, ok := k[cfg.SigningKeyID]; !ok {
+					log.Error().Strs("keys", k.IDs()).Msg("the signing key is gone from the Secret: events are refused until signing.keyID names a key in it")
+					return
+				}
+				log.Info().Strs("keys", k.IDs()).Msg("signing keys changed")
+			},
+			func(err error) { log.Error().Err(err).Msg("some signing keys can't be read") })
+	} else {
+		log.Warn().Msg("no --signing-keys: events go out unsigned, and the delivery guard drops them")
 	}
 	if cfg.KCPKubeconfig != "" && cfg.CoreKubeconfig != "" {
 		h.Providers = startProviders(ctx, cfg)
@@ -98,13 +131,14 @@ func runIngress(_ *cobra.Command, _ []string) { // coverage-ignore
 }
 
 // waitForFile waits until path exists, and reports false if ctx ended first.
-func waitForFile(ctx context.Context, path string) bool { // coverage-ignore
+// meanwhile says what doesn't work until then.
+func waitForFile(ctx context.Context, path, meanwhile string) bool { // coverage-ignore
 	for logged := false; ; logged = true {
 		if _, err := os.Stat(path); err == nil {
 			return true
 		}
 		if !logged {
-			log.Info().Str("file", path).Msg("waiting for the kcp kubeconfig; providers get 503 until it is there")
+			log.Info().Str("file", path).Msg("waiting for the kcp kubeconfig; " + meanwhile)
 		}
 		select {
 		case <-ctx.Done():
@@ -132,7 +166,7 @@ func startProviders(ctx context.Context, cfg config.IngressConfig) *ingress.Prov
 	decls.EndpointSlice, decls.Log = cfg.ProvidersEndpointSlice, log
 	owners := &claims.Index{}
 	go func() {
-		if !waitForFile(ctx, cfg.KCPKubeconfig) {
+		if !waitForFile(ctx, cfg.KCPKubeconfig, "providers get 503 until it is there") {
 			return
 		}
 		kcpCfg, err := clientcmd.BuildConfigFromFlags("", cfg.KCPKubeconfig)
